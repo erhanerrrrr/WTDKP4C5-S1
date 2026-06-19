@@ -49,7 +49,7 @@
  *  @{
  */
 #define BSP_CAPS_DISPLAY       1
-#define BSP_CAPS_TOUCH         1
+#define BSP_CAPS_TOUCH         0
 #define BSP_CAPS_BUTTONS       0
 #define BSP_CAPS_AUDIO         1
 #define BSP_CAPS_AUDIO_SPEAKER 1

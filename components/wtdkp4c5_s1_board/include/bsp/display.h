@@ -38,12 +38,12 @@
 /* LCD display color space */
 #define BSP_LCD_COLOR_SPACE         (ESP_LCD_COLOR_SPACE_RGB)
 
-/* LCD display definition 1024x600 */
-#define BSP_LCD_H_RES              (1024)
-#define BSP_LCD_V_RES              (600)
+/* LCD display definition 800x1280 */
+#define BSP_LCD_H_RES              (800)
+#define BSP_LCD_V_RES              (1280)
 
 #define BSP_LCD_MIPI_DSI_LANE_NUM          (2)    // 2 data lanes
-#define BSP_LCD_MIPI_DSI_LANE_BITRATE_MBPS (1000) // 1Gbps
+#define BSP_LCD_MIPI_DSI_LANE_BITRATE_MBPS (1500) // 1.5Gbps
 
 #define BSP_MIPI_DSI_PHY_PWR_LDO_CHAN       (3)  // LDO_VO3 is connected to VDD_MIPI_DPHY
 #define BSP_MIPI_DSI_PHY_PWR_LDO_VOLTAGE_MV (2500)

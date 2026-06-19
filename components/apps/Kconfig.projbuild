@@ -1,9 +1,50 @@
 menu "Video Configuration"
 
+    config EXAMPLE_DISPLAY_TEST_ONLY
+        bool "Run display-only test screen"
+        default y
+        help
+            Show a simple LVGL test screen without requiring touch, Wi-Fi, or camera.
+
+    config EXAMPLE_ENABLE_TOUCH
+        bool "Enable LCD touch input"
+        default n
+        help
+            Keep this disabled while bringing up third-party panels. The app can still
+            scan the I2C bus to identify the touch controller address.
+
+    config EXAMPLE_ENABLE_SETTINGS_APP
+        bool "Enable Settings app"
+        default n
+        help
+            Enable this only after ESP-Hosted Wi-Fi remote is configured and stable.
+
+    config EXAMPLE_ENABLE_CAMERA_APP
+        bool "Enable Camera app"
+        default n
+        help
+            Enable this only after a supported MIPI CSI camera sensor is configured.
+
+    config EXAMPLE_CAMERA_I2C_DETECT
+        bool "Probe IMX219 camera over I2C"
+        default n
+        help
+            Scan the camera SCCB/I2C bus and read the IMX219 model ID registers
+            without enabling the full camera application.
+
     config EXAMPLE_ENABLE_MIPI_CSI_CAM_SENSOR
         bool "Enable MIPI CSI Camera Sensor"
-        default y
+        default y if EXAMPLE_ENABLE_CAMERA_APP
+        default n
         depends on SOC_MIPI_CSI_SUPPORTED
+
+    config EXAMPLE_CAMERA_STREAM_TEST
+        bool "Open MIPI CSI camera and capture test frames"
+        default n
+        depends on EXAMPLE_ENABLE_MIPI_CSI_CAM_SENSOR
+        help
+            Initialize esp_video, open the MIPI CSI V4L2 device, and log captured
+            RAW frame statistics without enabling the Brookesia camera app.
 
     if EXAMPLE_ENABLE_MIPI_CSI_CAM_SENSOR
         config EXAMPLE_MIPI_CSI_SCCB_I2C_PORT
@@ -38,6 +79,19 @@ menu "Video Configuration"
             int "MIPI CSI Camera Sensor Power Down Pin"
             default -1
             range -1 56
+
+        config EXAMPLE_MIPI_CSI_CAM_SENSOR_XCLK_PIN
+            int "MIPI CSI Camera Sensor XCLK Pin"
+            default 20
+            range -1 56
+            help
+                IMX219 modules need an external clock before MIPI streaming. The
+                WTDKP4C5-S1 camera connector routes this signal to GPIO20.
+
+        config EXAMPLE_MIPI_CSI_CAM_SENSOR_XCLK_FREQ
+            int "MIPI CSI Camera Sensor XCLK Frequency"
+            default 24000000
+            range 0 40000000
     endif
 
     config EXAMPLE_ENABLE_PRINT_FPS_RATE_VALUE
