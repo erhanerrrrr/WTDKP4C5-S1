@@ -35,6 +35,7 @@
 #include "esp_video_init.h"
 #include "driver/ppa.h"
 #include "linux/videodev2.h"
+#include "yolo_vehicle_debug.hpp"
 #endif
 
 static const char *TAG = "app_main";
@@ -146,7 +147,8 @@ static constexpr uint32_t CAMERA_PREVIEW_X_OFFSET =
     (CAMERA_PREVIEW_LCD_WIDTH - CAMERA_PREVIEW_DRAW_WIDTH) / 2;
 static constexpr uint32_t CAMERA_PREVIEW_Y_OFFSET =
     (CAMERA_PREVIEW_LCD_HEIGHT - CAMERA_PREVIEW_DRAW_HEIGHT) / 2;
-static constexpr uint32_t CAMERA_PREVIEW_LOG_INTERVAL = 10;
+static constexpr int64_t CAMERA_PREVIEW_STATUS_INTERVAL_US = 5 * 1000 * 1000;
+static constexpr int CAMERA_PREVIEW_FRAMEBUFFER_COUNT = 3;
 static constexpr uint32_t CAMERA_PREVIEW_COPY_TILE_W = 32;
 static constexpr uint32_t CAMERA_PREVIEW_COPY_TILE_H = 16;
 static constexpr size_t CAMERA_PREVIEW_FRAMEBUFFER_BYTES =
@@ -159,8 +161,11 @@ static volatile bool s_camera_stream_started = false;
 static volatile bool s_camera_first_frame_received = false;
 static bsp_lcd_handles_t s_camera_preview_lcd = {};
 static esp_lcd_panel_handle_t s_camera_preview_panel = NULL;
-static uint16_t *s_camera_preview_framebuffer = NULL;
+static uint16_t *s_camera_preview_framebuffers[CAMERA_PREVIEW_FRAMEBUFFER_COUNT] = {};
+static int s_camera_preview_framebuffer_count = 0;
+static int s_camera_preview_next_framebuffer = 0;
 static bool s_camera_preview_ready = false;
+static int64_t s_camera_preview_next_status_us = 0;
 static bool s_camera_preview_map_ready = false;
 static bool s_camera_preview_framebuffer_dma_capable = false;
 static bool s_camera_preview_ppa_warned = false;
@@ -355,33 +360,44 @@ static esp_err_t init_camera_preview_display(void)
         framebuffer_alignment = CONFIG_CACHE_L1_CACHE_LINE_SIZE;
     }
 
-    s_camera_preview_framebuffer = static_cast<uint16_t *>(
-        heap_caps_aligned_alloc(framebuffer_alignment, CAMERA_PREVIEW_FRAMEBUFFER_BYTES,
-                                MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA | MALLOC_CAP_8BIT));
-    if (s_camera_preview_framebuffer != NULL) {
-        s_camera_preview_framebuffer_dma_capable = true;
-    }
-    if (s_camera_preview_framebuffer == NULL) {
-        s_camera_preview_framebuffer = static_cast<uint16_t *>(
+    s_camera_preview_framebuffer_dma_capable = true;
+    for (int i = 0; i < CAMERA_PREVIEW_FRAMEBUFFER_COUNT; i++) {
+        s_camera_preview_framebuffers[i] = static_cast<uint16_t *>(
             heap_caps_aligned_alloc(framebuffer_alignment, CAMERA_PREVIEW_FRAMEBUFFER_BYTES,
-                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    }
-    if (s_camera_preview_framebuffer == NULL) {
-        s_camera_preview_framebuffer = static_cast<uint16_t *>(
-            heap_caps_malloc(CAMERA_PREVIEW_FRAMEBUFFER_BYTES, MALLOC_CAP_8BIT));
-    }
-    if (s_camera_preview_framebuffer == NULL) {
-        ESP_LOGE(TAG, "Camera preview framebuffer allocation failed: %u bytes",
-                 static_cast<unsigned>(CAMERA_PREVIEW_FRAMEBUFFER_BYTES));
-        return ESP_ERR_NO_MEM;
+                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA | MALLOC_CAP_8BIT));
+        if (s_camera_preview_framebuffers[i] == NULL) {
+            s_camera_preview_framebuffer_dma_capable = false;
+            s_camera_preview_framebuffers[i] = static_cast<uint16_t *>(
+                heap_caps_aligned_alloc(framebuffer_alignment, CAMERA_PREVIEW_FRAMEBUFFER_BYTES,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        }
+        if (s_camera_preview_framebuffers[i] == NULL) {
+            s_camera_preview_framebuffer_dma_capable = false;
+            s_camera_preview_framebuffers[i] = static_cast<uint16_t *>(
+                heap_caps_malloc(CAMERA_PREVIEW_FRAMEBUFFER_BYTES, MALLOC_CAP_8BIT));
+        }
+        if (s_camera_preview_framebuffers[i] == NULL) {
+            if (s_camera_preview_framebuffer_count == 0) {
+                ESP_LOGE(TAG, "Camera preview framebuffer allocation failed: %u bytes",
+                         static_cast<unsigned>(CAMERA_PREVIEW_FRAMEBUFFER_BYTES));
+                return ESP_ERR_NO_MEM;
+            }
+            ESP_LOGW(TAG, "Camera preview using %d framebuffer(s); allocation stopped at %d",
+                     s_camera_preview_framebuffer_count,
+                     i);
+            break;
+        }
+
+        memset(s_camera_preview_framebuffers[i], 0, CAMERA_PREVIEW_FRAMEBUFFER_BYTES);
+        s_camera_preview_framebuffer_count++;
     }
 
-    memset(s_camera_preview_framebuffer, 0, CAMERA_PREVIEW_FRAMEBUFFER_BYTES);
+    s_camera_preview_next_framebuffer = (s_camera_preview_framebuffer_count > 1) ? 1 : 0;
     ret = esp_lcd_panel_draw_bitmap(s_camera_preview_panel,
                                     0, 0,
                                     CAMERA_PREVIEW_LCD_WIDTH,
                                     CAMERA_PREVIEW_LCD_HEIGHT,
-                                    s_camera_preview_framebuffer);
+                                    s_camera_preview_framebuffers[0]);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "LCD clear for camera preview failed: %s", esp_err_to_name(ret));
         return ret;
@@ -392,17 +408,33 @@ static esp_err_t init_camera_preview_display(void)
     s_camera_preview_ready = true;
     ESP_LOGI(TAG, "Camera preview display ready: LCD=%" PRIu32 "x%" PRIu32
                   ", source=%" PRIu32 "x%" PRIu32 ", draw=%" PRIu32 "x%" PRIu32
-                  " offset=(%" PRIu32 ",%" PRIu32 ") rotate=90cw",
+                  " offset=(%" PRIu32 ",%" PRIu32 ") rotate=90cw buffers=%d dma=%s",
              CAMERA_PREVIEW_LCD_WIDTH, CAMERA_PREVIEW_LCD_HEIGHT,
              CAMERA_STREAM_WIDTH, CAMERA_STREAM_HEIGHT,
              CAMERA_PREVIEW_DRAW_WIDTH, CAMERA_PREVIEW_DRAW_HEIGHT,
-             CAMERA_PREVIEW_X_OFFSET, CAMERA_PREVIEW_Y_OFFSET);
+             CAMERA_PREVIEW_X_OFFSET, CAMERA_PREVIEW_Y_OFFSET,
+             s_camera_preview_framebuffer_count,
+             s_camera_preview_framebuffer_dma_capable ? "yes" : "no");
     return ESP_OK;
 }
 
-static bool copy_camera_frame_to_preview_buffer_ppa(const uint8_t *frame, uint32_t *copy_ms)
+static uint16_t *next_camera_preview_framebuffer(void)
 {
-    if (s_camera_preview_ppa == NULL) {
+    if (s_camera_preview_framebuffer_count <= 0) {
+        return NULL;
+    }
+
+    uint16_t *framebuffer = s_camera_preview_framebuffers[s_camera_preview_next_framebuffer];
+    s_camera_preview_next_framebuffer =
+        (s_camera_preview_next_framebuffer + 1) % s_camera_preview_framebuffer_count;
+    return framebuffer;
+}
+
+static bool copy_camera_frame_to_preview_buffer_ppa(const uint8_t *frame,
+                                                    uint16_t *preview_framebuffer,
+                                                    uint32_t *copy_ms)
+{
+    if (s_camera_preview_ppa == NULL || preview_framebuffer == NULL) {
         return false;
     }
 
@@ -415,7 +447,7 @@ static bool copy_camera_frame_to_preview_buffer_ppa(const uint8_t *frame, uint32
     srm_config.in.block_offset_x = 0;
     srm_config.in.block_offset_y = 0;
     srm_config.in.srm_cm = PPA_SRM_COLOR_MODE_RGB565;
-    srm_config.out.buffer = s_camera_preview_framebuffer;
+    srm_config.out.buffer = preview_framebuffer;
     srm_config.out.buffer_size = CAMERA_PREVIEW_DRAW_BYTES;
     srm_config.out.pic_w = CAMERA_PREVIEW_DRAW_WIDTH;
     srm_config.out.pic_h = CAMERA_PREVIEW_DRAW_HEIGHT;
@@ -448,11 +480,13 @@ static bool copy_camera_frame_to_preview_buffer_ppa(const uint8_t *frame, uint32
     return true;
 }
 
-static bool copy_camera_frame_to_preview_buffer(const uint8_t *frame, size_t bytesused,
-                                                uint32_t frame_count, uint32_t *copy_ms)
+static bool copy_camera_frame_to_preview_buffer(const uint8_t *frame,
+                                                size_t bytesused,
+                                                uint32_t *copy_ms,
+                                                uint16_t **preview_framebuffer)
 {
     if (!s_camera_preview_ready || s_camera_preview_panel == NULL ||
-        s_camera_preview_framebuffer == NULL) {
+        s_camera_preview_framebuffer_count <= 0) {
         return false;
     }
 
@@ -465,13 +499,20 @@ static bool copy_camera_frame_to_preview_buffer(const uint8_t *frame, size_t byt
 
     prepare_camera_preview_mapping();
 
+    uint16_t *dst = next_camera_preview_framebuffer();
+    if (dst == NULL) {
+        return false;
+    }
+
     if (CAMERA_STREAM_PIXFMT == V4L2_PIX_FMT_RGB565 &&
-        copy_camera_frame_to_preview_buffer_ppa(frame, copy_ms)) {
+        copy_camera_frame_to_preview_buffer_ppa(frame, dst, copy_ms)) {
+        if (preview_framebuffer != NULL) {
+            *preview_framebuffer = dst;
+        }
         return true;
     }
 
     const int64_t copy_start_us = esp_timer_get_time();
-    uint16_t *dst = s_camera_preview_framebuffer;
 
     if (CAMERA_STREAM_PIXFMT == V4L2_PIX_FMT_RGB565) {
         const uint16_t *src = reinterpret_cast<const uint16_t *>(frame);
@@ -513,13 +554,18 @@ static bool copy_camera_frame_to_preview_buffer(const uint8_t *frame, size_t byt
     if (copy_ms != NULL) {
         *copy_ms = static_cast<uint32_t>((esp_timer_get_time() - copy_start_us) / 1000);
     }
+    if (preview_framebuffer != NULL) {
+        *preview_framebuffer = dst;
+    }
     return true;
 }
 
-static void flush_camera_preview_to_lcd(uint32_t frame_count, uint32_t copy_ms)
+static void flush_camera_preview_to_lcd(uint32_t frame_count,
+                                        uint32_t copy_ms,
+                                        const uint16_t *preview_framebuffer)
 {
     if (!s_camera_preview_ready || s_camera_preview_panel == NULL ||
-        s_camera_preview_framebuffer == NULL) {
+        preview_framebuffer == NULL) {
         return;
     }
 
@@ -528,14 +574,16 @@ static void flush_camera_preview_to_lcd(uint32_t frame_count, uint32_t copy_ms)
                                               CAMERA_PREVIEW_X_OFFSET, CAMERA_PREVIEW_Y_OFFSET,
                                               CAMERA_PREVIEW_X_OFFSET + CAMERA_PREVIEW_DRAW_WIDTH,
                                               CAMERA_PREVIEW_Y_OFFSET + CAMERA_PREVIEW_DRAW_HEIGHT,
-                                              s_camera_preview_framebuffer);
+                                              preview_framebuffer);
     if (ret != ESP_OK) {
         ESP_LOGW(TAG, "Draw camera preview frame failed: %s", esp_err_to_name(ret));
         return;
     }
 
-    if (frame_count <= 3 || frame_count % CAMERA_PREVIEW_LOG_INTERVAL == 0) {
-        uint32_t flush_ms = static_cast<uint32_t>((esp_timer_get_time() - flush_start_us) / 1000);
+    const int64_t now_us = esp_timer_get_time();
+    if (frame_count == 1 || now_us >= s_camera_preview_next_status_us) {
+        s_camera_preview_next_status_us = now_us + CAMERA_PREVIEW_STATUS_INTERVAL_US;
+        uint32_t flush_ms = static_cast<uint32_t>((now_us - flush_start_us) / 1000);
         ESP_LOGI(TAG, "Camera preview frame drawn: #%" PRIu32
                       " copy_ms=%" PRIu32 " flush_ms=%" PRIu32,
                  frame_count, copy_ms, flush_ms);
@@ -809,25 +857,28 @@ static esp_err_t capture_camera_stream_preview(void)
 
         frame_count++;
         total_bytes += buf.bytesused;
-        if (frame_count <= 3 || frame_count % CAMERA_PREVIEW_LOG_INTERVAL == 0) {
-            ESP_LOGI(TAG, "Camera frame dequeued: #%" PRIu32 " index=%" PRIu32
-                          " bytes=%" PRIu32 " sequence=%" PRIu32,
-                     frame_count, buf.index, buf.bytesused, buf.sequence);
-        }
         uint32_t copy_ms = 0;
+        uint16_t *preview_framebuffer = NULL;
         bool preview_copied = copy_camera_frame_to_preview_buffer(buffers[buf.index],
                                                                   buf.bytesused,
-                                                                  frame_count,
-                                                                  &copy_ms);
+                                                                  &copy_ms,
+                                                                  &preview_framebuffer);
+        if (preview_copied) {
+            flush_camera_preview_to_lcd(frame_count, copy_ms, preview_framebuffer);
+        }
+
+        if (CAMERA_STREAM_PIXFMT == V4L2_PIX_FMT_RGB565) {
+            yolo_vehicle_debug_submit_rgb565_frame(buffers[buf.index],
+                                                   buf.bytesused,
+                                                   CAMERA_STREAM_WIDTH,
+                                                   CAMERA_STREAM_HEIGHT,
+                                                   frame_count);
+        }
 
         if (ioctl(fd, VIDIOC_QBUF, &buf) != 0) {
             ESP_LOGE(TAG, "VIDIOC_QBUF returned frame failed, errno=%d", errno);
             ret = ESP_FAIL;
             goto cleanup;
-        }
-
-        if (preview_copied) {
-            flush_camera_preview_to_lcd(frame_count, copy_ms);
         }
 
         vTaskDelay(1);
@@ -907,7 +958,15 @@ static esp_err_t start_camera_stream_test(void)
         return ret;
     }
 
-    BaseType_t task_ret = xTaskCreate(camera_capture_task, "cam_capture", 8192, NULL, 4, NULL);
+    if (CAMERA_STREAM_PIXFMT == V4L2_PIX_FMT_RGB565) {
+        ret = yolo_vehicle_debug_start_rgb565(CAMERA_STREAM_WIDTH, CAMERA_STREAM_HEIGHT);
+        if (ret != ESP_OK) {
+            ESP_LOGW(TAG, "YOLO vehicle async worker did not start: %s; camera preview will continue",
+                     esp_err_to_name(ret));
+        }
+    }
+
+    BaseType_t task_ret = xTaskCreate(camera_capture_task, "cam_capture", 16 * 1024, NULL, 4, NULL);
     if (task_ret != pdPASS) {
         ESP_LOGE(TAG, "Failed to create camera capture task");
         return ESP_ERR_NO_MEM;
@@ -969,6 +1028,10 @@ extern "C" void app_main(void)
     ESP_ERROR_CHECK(err);
 
 #if CONFIG_EXAMPLE_CAMERA_STREAM_TEST
+    esp_log_level_set("csi_video", ESP_LOG_WARN);
+    esp_log_level_set("imx219", ESP_LOG_WARN);
+    esp_log_level_set("esp_video_init", ESP_LOG_WARN);
+
     ESP_LOGI(TAG, "Camera preview mode: initializing display before CSI");
     esp_err_t preview_display_ret = init_camera_preview_display();
     if (preview_display_ret != ESP_OK) {
@@ -1078,6 +1141,6 @@ extern "C" void app_main(void)
             ESP_LOGW("MEM", "WARNING: Internal memory critically low!");
         }
 
-        vTaskDelay(pdMS_TO_TICKS(5000)); // Increased delay to reduce overhead
+        vTaskDelay(pdMS_TO_TICKS(30000));
     }
 }

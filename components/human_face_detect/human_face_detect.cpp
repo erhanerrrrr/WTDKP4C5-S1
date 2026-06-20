@@ -1,4 +1,7 @@
 #include "human_face_detect.hpp"
+#include "esp_log.h"
+
+#include <cstring>
 
 #if CONFIG_HUMAN_FACE_DETECT_MODEL_IN_FLASH_RODATA
 extern const uint8_t human_face_detect_espdl[] asm("_binary_human_face_detect_espdl_start");
@@ -17,14 +20,14 @@ MSR::MSR(const char *model_name)
     m_model =
         new dl::Model(model_name, static_cast<fbs::model_location_type_t>(CONFIG_HUMAN_FACE_DETECT_MODEL_LOCATION));
 #endif
-#if CONFIG_IDF_TARGET_ESP32P4
-    m_image_preprocessor = new dl::image::ImagePreprocessor(
-        m_model, {0, 0, 0}, {1, 1, 1}, DL_IMAGE_CAP_RGB_SWAP | DL_IMAGE_CAP_RGB565_BIG_ENDIAN);
-#else
-    m_image_preprocessor = new dl::image::ImagePreprocessor(m_model, {0, 0, 0}, {1, 1, 1}, DL_IMAGE_CAP_RGB_SWAP);
-#endif
-    m_postprocessor = new dl::detect::MSRPostprocessor(
-        m_model, 0.5, 0.5, 10, {{8, 8, 9, 9, {{16, 16}, {32, 32}}}, {16, 16, 9, 9, {{64, 64}, {128, 128}}}});
+    m_image_preprocessor = new dl::image::ImagePreprocessor(m_model, {0, 0, 0}, {1, 1, 1}, true);
+    m_postprocessor = new dl::detect::MSRPostprocessor(m_model,
+                                                       m_image_preprocessor,
+                                                       0.5,
+                                                       0.5,
+                                                       10,
+                                                       {{8, 8, 9, 9, {{16, 16}, {32, 32}}},
+                                                        {16, 16, 9, 9, {{64, 64}, {128, 128}}}});
 }
 
 MNP::MNP(const char *model_name)
@@ -36,13 +39,9 @@ MNP::MNP(const char *model_name)
     m_model =
         new dl::Model(model_name, static_cast<fbs::model_location_type_t>(CONFIG_HUMAN_FACE_DETECT_MODEL_LOCATION));
 #endif
-#if CONFIG_IDF_TARGET_ESP32P4
-    m_image_preprocessor = new dl::image::ImagePreprocessor(
-        m_model, {0, 0, 0}, {1, 1, 1}, DL_IMAGE_CAP_RGB_SWAP | DL_IMAGE_CAP_RGB565_BIG_ENDIAN);
-#else
-    m_image_preprocessor = new dl::image::ImagePreprocessor(m_model, {0, 0, 0}, {1, 1, 1}, DL_IMAGE_CAP_RGB_SWAP);
-#endif
-    m_postprocessor = new dl::detect::MNPPostprocessor(m_model, 0.5, 0.5, 10, {{1, 1, 0, 0, {{48, 48}}}});
+    m_image_preprocessor = new dl::image::ImagePreprocessor(m_model, {0, 0, 0}, {1, 1, 1}, true);
+    m_postprocessor =
+        new dl::detect::MNPPostprocessor(m_model, m_image_preprocessor, 0.5, 0.5, 10, {{1, 1, 0, 0, {{48, 48}}}});
 }
 
 MNP::~MNP()
@@ -84,10 +83,6 @@ std::list<dl::detect::result_t> &MNP::run(const dl::image::img_t &img, std::list
         latency[1].end();
 
         latency[2].start();
-        m_postprocessor->set_resize_scale_x(m_image_preprocessor->get_resize_scale_x());
-        m_postprocessor->set_resize_scale_y(m_image_preprocessor->get_resize_scale_y());
-        m_postprocessor->set_top_left_x(m_image_preprocessor->get_top_left_x());
-        m_postprocessor->set_top_left_y(m_image_preprocessor->get_top_left_y());
         m_postprocessor->postprocess();
         latency[2].end();
     }
@@ -119,22 +114,70 @@ std::list<dl::detect::result_t> &MSRMNP::run(const dl::image::img_t &img)
     return m_mnp->run(img, candidates);
 }
 
+dl::detect::Detect &MSRMNP::set_score_thr(float score_thr, int idx)
+{
+    if (idx == 0) {
+        m_msr->set_score_thr(score_thr);
+    } else if (idx == 1) {
+        m_mnp->set_score_thr(score_thr);
+    }
+    return *this;
+}
+
+dl::detect::Detect &MSRMNP::set_nms_thr(float nms_thr, int idx)
+{
+    if (idx == 0) {
+        m_msr->set_nms_thr(nms_thr);
+    } else if (idx == 1) {
+        m_mnp->set_nms_thr(nms_thr);
+    }
+    return *this;
+}
+
+dl::Model *MSRMNP::get_raw_model(int idx)
+{
+    if (idx == 0) {
+        return m_msr->get_raw_model();
+    } else if (idx == 1) {
+        return m_mnp->get_raw_model();
+    }
+    return nullptr;
+}
+
 } // namespace human_face_detect
 
-HumanFaceDetect::HumanFaceDetect(const char *sdcard_model_dir, model_type_t model_type)
+HumanFaceDetect::HumanFaceDetect(const char *sdcard_model_dir, model_type_t model_type) : m_model_type(model_type)
 {
-    switch (model_type) {
+    m_model = nullptr;
+    m_score_thr[0] = 0.5;
+    m_score_thr[1] = 0.5;
+    m_nms_thr[0] = 0.5;
+    m_nms_thr[1] = 0.5;
+    m_sdcard_model_dir[0] = '\0';
+    if (sdcard_model_dir) {
+        strncpy(m_sdcard_model_dir, sdcard_model_dir, sizeof(m_sdcard_model_dir) - 1);
+        m_sdcard_model_dir[sizeof(m_sdcard_model_dir) - 1] = '\0';
+    }
+}
+
+void HumanFaceDetect::load_model()
+{
+    if (m_model) {
+        return;
+    }
+
+    switch (m_model_type) {
     case model_type_t::MSRMNP_S8_V1: {
 #if CONFIG_HUMAN_FACE_DETECT_MSRMNP_S8_V1
 #if !CONFIG_HUMAN_FACE_DETECT_MODEL_IN_SDCARD
         m_model =
             new human_face_detect::MSRMNP("human_face_detect_msr_s8_v1.espdl", "human_face_detect_mnp_s8_v1.espdl");
 #else
-        if (sdcard_model_dir) {
+        if (m_sdcard_model_dir[0] != '\0') {
             char msr_dir[128];
-            snprintf(msr_dir, sizeof(msr_dir), "%s/human_face_detect_msr_s8_v1.espdl", sdcard_model_dir);
+            snprintf(msr_dir, sizeof(msr_dir), "%s/human_face_detect_msr_s8_v1.espdl", m_sdcard_model_dir);
             char mnp_dir[128];
-            snprintf(mnp_dir, sizeof(mnp_dir), "%s/human_face_detect_mnp_s8_v1.espdl", sdcard_model_dir);
+            snprintf(mnp_dir, sizeof(mnp_dir), "%s/human_face_detect_mnp_s8_v1.espdl", m_sdcard_model_dir);
             m_model = new human_face_detect::MSRMNP(msr_dir, mnp_dir);
         } else {
             ESP_LOGE("human_face_detect", "please pass sdcard mount point as parameter.");
@@ -145,5 +188,12 @@ HumanFaceDetect::HumanFaceDetect(const char *sdcard_model_dir, model_type_t mode
 #endif
         break;
     }
+    }
+
+    if (m_model) {
+        m_model->set_score_thr(m_score_thr[0], 0);
+        m_model->set_score_thr(m_score_thr[1], 1);
+        m_model->set_nms_thr(m_nms_thr[0], 0);
+        m_model->set_nms_thr(m_nms_thr[1], 1);
     }
 }
