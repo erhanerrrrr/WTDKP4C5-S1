@@ -1,0 +1,211 @@
+#include "speech_player.h"
+
+#include <stddef.h>
+#include <inttypes.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+
+#include "driver/i2s_std.h"
+#include "driver/gpio.h"
+#include "esp_check.h"
+#include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "sdkconfig.h"
+
+static const char *TAG = "speech_player";
+
+extern const uint8_t hello_world_wav_start[] asm("_binary_hello_world_wav_start");
+extern const uint8_t hello_world_wav_end[] asm("_binary_hello_world_wav_end");
+
+typedef struct {
+    const uint8_t *pcm;
+    size_t pcm_size;
+    uint32_t sample_rate;
+    uint16_t channels;
+    uint16_t bits_per_sample;
+} wav_view_t;
+
+static i2s_chan_handle_t s_i2s_tx;
+static bool s_initialized;
+
+void speech_player_emit_event(const char *event, const char *detail_json)
+{
+#if CONFIG_SPEECH_PLAYER_ENABLE_SERIAL_EVENTS
+    if (event == NULL || event[0] == '\0') {
+        return;
+    }
+    if (detail_json == NULL || detail_json[0] == '\0') {
+        detail_json = "{}";
+    }
+
+    printf("SPEECH_EVENT {\"event\":\"%s\",\"detail\":%s}\n", event, detail_json);
+#else
+    (void)event;
+    (void)detail_json;
+#endif
+}
+
+static uint16_t read_le16(const uint8_t *p)
+{
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static uint32_t read_le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static esp_err_t wav_parse(const uint8_t *data, size_t size, wav_view_t *out)
+{
+    ESP_RETURN_ON_FALSE(data && out, ESP_ERR_INVALID_ARG, TAG, "invalid WAV arguments");
+    ESP_RETURN_ON_FALSE(size >= 44, ESP_ERR_INVALID_SIZE, TAG, "WAV is too small");
+    ESP_RETURN_ON_FALSE(memcmp(data, "RIFF", 4) == 0 && memcmp(data + 8, "WAVE", 4) == 0,
+                        ESP_ERR_INVALID_ARG, TAG, "not a RIFF/WAVE file");
+
+    bool have_fmt = false;
+    bool have_data = false;
+    uint16_t audio_format = 0;
+    memset(out, 0, sizeof(*out));
+
+    size_t pos = 12;
+    while (pos + 8 <= size) {
+        const uint8_t *chunk = data + pos;
+        uint32_t chunk_size = read_le32(chunk + 4);
+        size_t payload = pos + 8;
+        ESP_RETURN_ON_FALSE(payload <= size, ESP_ERR_INVALID_SIZE, TAG, "invalid WAV chunk");
+        ESP_RETURN_ON_FALSE(chunk_size <= size - payload, ESP_ERR_INVALID_SIZE, TAG, "truncated WAV chunk");
+
+        if (memcmp(chunk, "fmt ", 4) == 0) {
+            ESP_RETURN_ON_FALSE(chunk_size >= 16, ESP_ERR_INVALID_SIZE, TAG, "invalid fmt chunk");
+            audio_format = read_le16(data + payload);
+            out->channels = read_le16(data + payload + 2);
+            out->sample_rate = read_le32(data + payload + 4);
+            out->bits_per_sample = read_le16(data + payload + 14);
+            have_fmt = true;
+        } else if (memcmp(chunk, "data", 4) == 0) {
+            out->pcm = data + payload;
+            out->pcm_size = chunk_size;
+            have_data = true;
+        }
+
+        pos = payload + chunk_size + (chunk_size & 1);
+    }
+
+    ESP_RETURN_ON_FALSE(have_fmt && have_data, ESP_ERR_NOT_FOUND, TAG, "missing WAV fmt/data chunk");
+    ESP_RETURN_ON_FALSE(audio_format == 1, ESP_ERR_NOT_SUPPORTED, TAG, "only PCM WAV is supported");
+    ESP_RETURN_ON_FALSE(out->bits_per_sample == 16, ESP_ERR_NOT_SUPPORTED, TAG, "only 16-bit WAV is supported");
+    ESP_RETURN_ON_FALSE(out->channels == 1 || out->channels == 2, ESP_ERR_NOT_SUPPORTED,
+                        TAG, "only mono/stereo WAV is supported");
+
+    return ESP_OK;
+}
+
+static esp_err_t i2s_reconfigure_for_wav(const wav_view_t *wav)
+{
+    ESP_RETURN_ON_FALSE(wav, ESP_ERR_INVALID_ARG, TAG, "missing WAV view");
+
+    if (s_i2s_tx) {
+        ESP_RETURN_ON_ERROR(i2s_channel_disable(s_i2s_tx), TAG, "disable I2S TX failed");
+        ESP_RETURN_ON_ERROR(i2s_del_channel(s_i2s_tx), TAG, "delete I2S TX failed");
+        s_i2s_tx = NULL;
+    }
+
+    i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(CONFIG_SPEECH_PLAYER_I2S_PORT, I2S_ROLE_MASTER);
+    chan_cfg.auto_clear = true;
+    ESP_RETURN_ON_ERROR(i2s_new_channel(&chan_cfg, &s_i2s_tx, NULL), TAG, "create I2S TX failed");
+
+    i2s_std_config_t std_cfg = {
+        .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(wav->sample_rate),
+        .slot_cfg = I2S_STD_PHILIP_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT,
+                                                       wav->channels == 1 ? I2S_SLOT_MODE_MONO : I2S_SLOT_MODE_STEREO),
+        .gpio_cfg = {
+            .mclk = GPIO_NUM_NC,
+            .bclk = (gpio_num_t)CONFIG_SPEECH_PLAYER_I2S_BCLK_GPIO,
+            .ws = (gpio_num_t)CONFIG_SPEECH_PLAYER_I2S_WS_GPIO,
+            .dout = (gpio_num_t)CONFIG_SPEECH_PLAYER_I2S_DOUT_GPIO,
+            .din = GPIO_NUM_NC,
+            .invert_flags = {
+                .mclk_inv = false,
+                .bclk_inv = false,
+                .ws_inv = false,
+            },
+        },
+    };
+
+    ESP_RETURN_ON_ERROR(i2s_channel_init_std_mode(s_i2s_tx, &std_cfg), TAG, "init I2S std mode failed");
+    ESP_RETURN_ON_ERROR(i2s_channel_enable(s_i2s_tx), TAG, "enable I2S TX failed");
+
+    ESP_LOGI(TAG, "I2S ready: port=%d bclk=%d ws=%d dout=%d rate=%" PRIu32 "Hz channels=%u",
+             CONFIG_SPEECH_PLAYER_I2S_PORT,
+             CONFIG_SPEECH_PLAYER_I2S_BCLK_GPIO,
+             CONFIG_SPEECH_PLAYER_I2S_WS_GPIO,
+             CONFIG_SPEECH_PLAYER_I2S_DOUT_GPIO,
+             wav->sample_rate,
+             wav->channels);
+    return ESP_OK;
+}
+
+esp_err_t speech_player_init(void)
+{
+    s_initialized = true;
+    return ESP_OK;
+}
+
+esp_err_t speech_player_play_sample(speech_sample_t sample)
+{
+    ESP_RETURN_ON_FALSE(s_initialized, ESP_ERR_INVALID_STATE, TAG, "speech player is not initialized");
+
+    const uint8_t *wav_data = NULL;
+    size_t wav_size = 0;
+
+    switch (sample) {
+    case SPEECH_SAMPLE_HELLO_WORLD:
+        speech_player_emit_event("hello_world", "{\"sample\":\"hello_world\"}");
+        wav_data = hello_world_wav_start;
+        wav_size = (size_t)(hello_world_wav_end - hello_world_wav_start);
+        break;
+    default:
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    wav_view_t wav;
+    ESP_RETURN_ON_ERROR(wav_parse(wav_data, wav_size, &wav), TAG, "parse WAV failed");
+    ESP_RETURN_ON_ERROR(i2s_reconfigure_for_wav(&wav), TAG, "configure I2S failed");
+
+    const int volume = CONFIG_SPEECH_PLAYER_VOLUME_PERCENT;
+    const uint8_t *write_data = wav.pcm;
+    size_t write_size = wav.pcm_size;
+
+    int16_t volume_buf[512];
+    if (volume < 100) {
+        size_t offset = 0;
+        while (offset < wav.pcm_size) {
+            size_t chunk = wav.pcm_size - offset;
+            if (chunk > sizeof(volume_buf)) {
+                chunk = sizeof(volume_buf);
+            }
+            chunk &= ~(size_t)1;
+            memcpy(volume_buf, wav.pcm + offset, chunk);
+            for (size_t i = 0; i < chunk / sizeof(int16_t); i++) {
+                volume_buf[i] = (int16_t)(((int32_t)volume_buf[i] * volume) / 100);
+            }
+            size_t written = 0;
+            ESP_RETURN_ON_ERROR(i2s_channel_write(s_i2s_tx, volume_buf, chunk, &written, portMAX_DELAY),
+                                TAG, "write I2S failed");
+            offset += chunk;
+        }
+    } else {
+        size_t written = 0;
+        ESP_RETURN_ON_ERROR(i2s_channel_write(s_i2s_tx, write_data, write_size, &written, portMAX_DELAY),
+                            TAG, "write I2S failed");
+    }
+
+    ESP_LOGI(TAG, "played sample %d, %u bytes", sample, (unsigned)wav.pcm_size);
+    return ESP_OK;
+}
+
+esp_err_t speech_player_play_hello_world(void)
+{
+    return speech_player_play_sample(SPEECH_SAMPLE_HELLO_WORLD);
+}

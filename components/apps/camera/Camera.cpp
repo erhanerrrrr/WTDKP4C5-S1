@@ -19,6 +19,8 @@
 #include "esp_check.h"
 #include "esp_heap_caps.h"
 #include "driver/ppa.h"
+#include "speech_player.h"
+#include "speech_semantics.h"
 
 #include "bsp/esp-bsp.h"
 
@@ -71,6 +73,53 @@ static void camera_video_frame_operation(uint8_t *camera_buf, uint8_t camera_buf
                                        size_t camera_buf_len);
 
 static bool ppa_trans_done_cb(ppa_client_handle_t ppa_client, ppa_event_data_t *event_data, void *user_data);
+
+static void emit_detection_speech_event(EventBits_t current_bits, uint32_t width, uint32_t height)
+{
+    if (detect_bound.empty()) {
+        return;
+    }
+
+    int left = 0;
+    int center = 0;
+    int right = 0;
+    int nearest_area = 0;
+
+    for (const auto &bound : detect_bound) {
+        if (bound.size() < 4) {
+            continue;
+        }
+        const int x1 = bound[0];
+        const int y1 = bound[1];
+        const int x2 = bound[2];
+        const int y2 = bound[3];
+        const int cx = (x1 + x2) / 2;
+        const int area = (x2 - x1) * (y2 - y1);
+        if (area > nearest_area) {
+            nearest_area = area;
+        }
+
+        if (cx < (int)width / 3) {
+            left++;
+        } else if (cx > (int)width * 2 / 3) {
+            right++;
+        } else {
+            center++;
+        }
+    }
+
+    speech_vision_observation_t vision = {
+        .object = (current_bits & CAMERA_EVENT_PED_DETECT) ? SPEECH_OBJECT_PEDESTRIAN : SPEECH_OBJECT_FACE,
+        .count = (uint16_t)detect_bound.size(),
+        .left_count = (uint16_t)left,
+        .center_count = (uint16_t)center,
+        .right_count = (uint16_t)right,
+        .nearest_area = (uint32_t)nearest_area,
+        .frame_width = (uint16_t)width,
+        .frame_height = (uint16_t)height,
+    };
+    speech_semantics_submit_vision(&vision);
+}
 
 Camera::Camera(uint16_t hor_res, uint16_t ver_res):
     ESP_Brookesia_PhoneApp("Camera", &img_app_camera, false),  // auto_resize_visual_area
@@ -482,6 +531,8 @@ static void camera_video_frame_operation(uint8_t *camera_buf, uint8_t camera_buf
 
             camera_pipeline_queue_element_index(detect_pipeline, detect_element->index);
         }
+
+        emit_detection_speech_event(current_bits, camera_buf_hes, camera_buf_ves);
 
         // Draw detection results
         uint16_t *rgb_buf = reinterpret_cast<uint16_t*>(camera_buf);

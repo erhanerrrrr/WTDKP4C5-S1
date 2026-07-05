@@ -7,3 +7,6 @@ sdkconfig
 .cache/
 sdkconfig.old
 tmp/
+__pycache__/
+*.pyc
+tools/.tts_cache/

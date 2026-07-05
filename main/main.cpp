@@ -28,6 +28,8 @@
 #include "bsp/esp-bsp.h"
 #include "esp_brookesia.hpp"
 #include "apps.h"
+#include "speech_player.h"
+#include "speech_semantics.h"
 
 #if CONFIG_EXAMPLE_CAMERA_STREAM_TEST
 #include "esp_video_device.h"
@@ -967,6 +969,20 @@ extern "C" void app_main(void)
         err = nvs_flash_init();
     }
     ESP_ERROR_CHECK(err);
+
+    esp_err_t speech_ret = speech_player_init();
+    if (speech_ret == ESP_OK) {
+        speech_semantics_init();
+    }
+
+#if CONFIG_SPEECH_PLAYER_ENABLE_BOOT_TEST
+    if (speech_ret == ESP_OK) {
+        speech_ret = speech_player_play_hello_world();
+    }
+    if (speech_ret != ESP_OK) {
+        ESP_LOGW(TAG, "Speech boot test failed: %s", esp_err_to_name(speech_ret));
+    }
+#endif
 
 #if CONFIG_EXAMPLE_CAMERA_STREAM_TEST
     ESP_LOGI(TAG, "Camera preview mode: initializing display before CSI");

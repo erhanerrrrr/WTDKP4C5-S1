@@ -1,0 +1,40 @@
+menu "Speech Player"
+
+    config SPEECH_PLAYER_ENABLE_BOOT_TEST
+        bool "Play speech sample at boot"
+        default y
+        help
+            Play the embedded hello_world.wav sample once during application startup.
+
+    config SPEECH_PLAYER_ENABLE_SERIAL_EVENTS
+        bool "Emit speech events to serial logs"
+        default y
+        help
+            Print structured SPEECH_EVENT JSON lines for a host-side speech bridge.
+
+    config SPEECH_PLAYER_I2S_PORT
+        int "I2S peripheral index"
+        default 1
+        range 0 2
+
+    config SPEECH_PLAYER_I2S_BCLK_GPIO
+        int "I2S BCLK GPIO"
+        default 39
+        range -1 54
+
+    config SPEECH_PLAYER_I2S_WS_GPIO
+        int "I2S WS/LRCLK GPIO"
+        default 40
+        range -1 54
+
+    config SPEECH_PLAYER_I2S_DOUT_GPIO
+        int "I2S DOUT/DIN GPIO"
+        default 41
+        range -1 54
+
+    config SPEECH_PLAYER_VOLUME_PERCENT
+        int "Software volume percent"
+        default 80
+        range 0 100
+
+endmenu
