@@ -1,0 +1,61 @@
+menu "TinyF Laser Configuration"
+
+    config EXAMPLE_ENABLE_TINYF_LASER
+        bool "Enable TinyF laser distance reader"
+        default y
+        help
+            Read ASCII distance frames from a TinyF/MINIF laser module and print
+            parsed measurements to the serial log.
+
+    if EXAMPLE_ENABLE_TINYF_LASER
+        config EXAMPLE_TINYF_LASER_UART_PORT
+            int "TinyF UART port"
+            default 1
+            range 0 2
+
+        config EXAMPLE_TINYF_LASER_TX_GPIO
+            int "TinyF UART TX GPIO"
+            default 10
+            range -1 56
+            help
+                Connect this GPIO to the TinyF RXD pin. WTDKP4C5-S1 J2-37
+                routes ESP32-P4 GPIO10/UART1_TXD.
+
+        config EXAMPLE_TINYF_LASER_RX_GPIO
+            int "TinyF UART RX GPIO"
+            default 11
+            range -1 56
+            help
+                Connect this GPIO to the TinyF TXD pin. WTDKP4C5-S1 J2-30
+                routes ESP32-P4 GPIO11/UART1_RXD.
+
+        config EXAMPLE_TINYF_LASER_BAUD_RATE
+            int "TinyF UART baud rate"
+            default 115200
+            range 9600 460800
+
+        config EXAMPLE_TINYF_LASER_RX_BUF_SIZE
+            int "TinyF UART RX buffer size"
+            default 1024
+            range 256 4096
+
+        config EXAMPLE_TINYF_LASER_TASK_STACK_SIZE
+            int "TinyF reader task stack size"
+            default 4096
+            range 2048 8192
+
+        config EXAMPLE_TINYF_LASER_TASK_PRIORITY
+            int "TinyF reader task priority"
+            default 4
+            range 1 10
+
+        config EXAMPLE_TINYF_LASER_LOG_INTERVAL_MS
+            int "TinyF serial log interval in milliseconds"
+            default 1000
+            range 100 10000
+            help
+                Throttle parsed distance logs without changing the TinyF module
+                UART output frame rate.
+    endif
+
+endmenu

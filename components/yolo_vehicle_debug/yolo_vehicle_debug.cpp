@@ -3,6 +3,7 @@
 #include <inttypes.h>
 #include <list>
 #include <new>
+#include <stdio.h>
 #include <string.h>
 #include <vector>
 
@@ -21,6 +22,7 @@ static constexpr float YOLO_VEHICLE_MIN_CONFIDENCE = 0.50f;
 static constexpr float YOLO_VEHICLE_NMS_THRESHOLD = 0.70f;
 static constexpr int64_t YOLO_VEHICLE_IDLE_LOG_INTERVAL_US = 10 * 1000 * 1000;
 static constexpr int64_t YOLO_VEHICLE_HIT_LOG_INTERVAL_US = 2 * 1000 * 1000;
+static constexpr int64_t YOLO_VEHICLE_CN_ALERT_INTERVAL_US = 2 * 1000 * 1000;
 static constexpr int64_t YOLO_VEHICLE_PENDING_REFRESH_INTERVAL_US = 100 * 1000;
 static constexpr uint32_t YOLO_VEHICLE_POST_INFER_YIELD_MS = 30;
 static constexpr size_t RGB565_BYTES_PER_PIXEL = 2;
@@ -33,6 +35,7 @@ static bool s_first_run = true;
 static bool s_short_frame_warned = false;
 static int64_t s_next_idle_log_us = 0;
 static int64_t s_next_hit_log_us = 0;
+static int64_t s_next_cn_alert_us = 0;
 
 static SemaphoreHandle_t s_frame_lock = nullptr;
 static TaskHandle_t s_task_handle = nullptr;
@@ -83,6 +86,26 @@ static const char *vehicle_category_name(int category)
     }
 }
 
+static const char *vehicle_category_name_zh(int category)
+{
+    switch (category) {
+    case 1:
+        return "自行车";
+    case 2:
+        return "汽车";
+    case 3:
+        return "摩托车";
+    case 5:
+        return "公交车";
+    case 6:
+        return "火车";
+    case 7:
+        return "卡车";
+    default:
+        return "目标";
+    }
+}
+
 static const char *coco_category_name(int category)
 {
     static const char *const names[] = {
@@ -105,17 +128,47 @@ static const char *coco_category_name(int category)
     return names[category];
 }
 
-static const char *box_direction(const std::vector<int> &box, uint16_t width)
+static int box_direction_index(const std::vector<int> &box, uint16_t width)
 {
     if (box.size() < 4 || width == 0) {
-        return "unknown";
+        return -1;
     }
 
     const int center_x = (box[0] + box[2]) / 2;
     if (center_x < width / 3) {
-        return "front-left";
+        return 0;
     }
     if (center_x > (width * 2) / 3) {
+        return 2;
+    }
+    return 1;
+}
+
+static const char *box_direction_name_zh(int direction)
+{
+    switch (direction) {
+    case 0:
+        return "左前方";
+    case 1:
+        return "前方";
+    case 2:
+        return "右前方";
+    default:
+        return "前方";
+    }
+}
+
+static const char *box_direction(const std::vector<int> &box, uint16_t width)
+{
+    int direction = box_direction_index(box, width);
+    if (direction < 0) {
+        return "unknown";
+    }
+
+    if (direction == 0) {
+        return "front-left";
+    }
+    if (direction == 2) {
         return "front-right";
     }
     return "front";
@@ -175,6 +228,57 @@ static esp_err_t ensure_frame_storage(uint16_t width, uint16_t height)
              static_cast<unsigned>(expected_bytes),
              static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
     return ESP_OK;
+}
+
+static void print_chinese_vehicle_alerts(const std::list<dl::detect::result_t> &results,
+                                         uint16_t width)
+{
+    const int64_t now_us = esp_timer_get_time();
+    if (now_us < s_next_cn_alert_us) {
+        return;
+    }
+
+    const dl::detect::result_t *best_targets[3] = {};
+    for (const auto &result : results) {
+        if (result.score < YOLO_VEHICLE_MIN_CONFIDENCE || !is_vehicle_category(result.category) ||
+            result.box.size() < 4) {
+            continue;
+        }
+
+        int direction = box_direction_index(result.box, width);
+        if (direction < 0) {
+            continue;
+        }
+
+        if (best_targets[direction] == nullptr ||
+            result.score > best_targets[direction]->score) {
+            best_targets[direction] = &result;
+        }
+    }
+
+    bool has_target = false;
+    for (const auto *target : best_targets) {
+        if (target != nullptr) {
+            has_target = true;
+            break;
+        }
+    }
+    if (!has_target) {
+        return;
+    }
+
+    s_next_cn_alert_us = now_us + YOLO_VEHICLE_CN_ALERT_INTERVAL_US;
+    for (int direction = 0; direction < 3; direction++) {
+        const dl::detect::result_t *target = best_targets[direction];
+        if (target == nullptr) {
+            continue;
+        }
+
+        printf("%s有%s\r\n",
+               box_direction_name_zh(direction),
+               vehicle_category_name_zh(target->category));
+    }
+    fflush(stdout);
 }
 
 static void log_detection_results(const std::list<dl::detect::result_t> &results,
@@ -307,6 +411,8 @@ static void yolo_vehicle_debug_task(void *arg)
                 submit_us > 0 ? static_cast<uint32_t>((infer_start_us - submit_us) / 1000) : 0;
             std::list<dl::detect::result_t> &results = s_detector->run(img);
             const uint32_t infer_ms = static_cast<uint32_t>((esp_timer_get_time() - infer_start_us) / 1000);
+
+            print_chinese_vehicle_alerts(results, s_frame_width);
 
             log_detection_results(results,
                                   s_frame_width,

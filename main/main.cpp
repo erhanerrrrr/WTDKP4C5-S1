@@ -29,6 +29,10 @@
 #include "esp_brookesia.hpp"
 #include "apps.h"
 
+#if CONFIG_EXAMPLE_ENABLE_TINYF_LASER
+#include "tinyf_laser.h"
+#endif
+
 #if CONFIG_EXAMPLE_CAMERA_STREAM_TEST
 #include "esp_video_device.h"
 #include "esp_video_isp_ioctl.h"
@@ -1113,6 +1117,13 @@ extern "C" void app_main(void)
     esp_err_t camera_ret = start_camera_stream_test();
     if (camera_ret != ESP_OK) {
         ESP_LOGE(TAG, "Camera stream test did not start: %s", esp_err_to_name(camera_ret));
+    }
+#endif
+
+#if CONFIG_EXAMPLE_ENABLE_TINYF_LASER
+    esp_err_t tinyf_ret = tinyf_laser_start();
+    if (tinyf_ret != ESP_OK) {
+        ESP_LOGE(TAG, "TinyF laser reader did not start: %s", esp_err_to_name(tinyf_ret));
     }
 #endif
 

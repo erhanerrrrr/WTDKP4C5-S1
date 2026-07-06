@@ -1,7 +1,7 @@
 idf_component_register(
     SRCS main.cpp
     INCLUDE_DIRS .
-    REQUIRES apps wtdkp4c5_s1_board yolo_vehicle_debug esp_video esp_cam_sensor imx219_sensor esp_timer esp_mm esp_driver_ppa esp_driver_i2c esp_driver_gpio esp_driver_ledc nvs_flash)
+    REQUIRES apps wtdkp4c5_s1_board yolo_vehicle_debug tinyf_laser esp_video esp_cam_sensor imx219_sensor esp_timer esp_mm esp_driver_ppa esp_driver_i2c esp_driver_gpio esp_driver_ledc nvs_flash)
 
 idf_component_get_property(LVGL_LIB lvgl__lvgl COMPONENT_LIB)
 target_compile_options(
