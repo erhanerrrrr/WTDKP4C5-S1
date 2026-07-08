@@ -1,0 +1,83 @@
+menu "Speech Player"
+
+    config SPEECH_PLAYER_ENABLE_BOOT_TEST
+        bool "Play speech sample at boot"
+        default y
+        help
+            Play the embedded hello_world.wav sample once during application startup.
+
+    config SPEECH_PLAYER_ENABLE_SERIAL_EVENTS
+        bool "Emit speech events to serial logs"
+        default y
+        help
+            Print structured SPEECH_EVENT JSON lines for a host-side speech bridge.
+
+    config SPEECH_PLAYER_I2S_PORT
+        int "I2S peripheral index"
+        default 1
+        range 0 2
+
+    config SPEECH_PLAYER_I2S_BCLK_GPIO
+        int "I2S BCLK GPIO"
+        default 39
+        range -1 54
+
+    config SPEECH_PLAYER_I2S_WS_GPIO
+        int "I2S WS/LRCLK GPIO"
+        default 40
+        range -1 54
+
+    config SPEECH_PLAYER_I2S_DOUT_GPIO
+        int "I2S DOUT/DIN GPIO"
+        default 41
+        range -1 54
+
+    config SPEECH_PLAYER_VOLUME_PERCENT
+        int "Software volume percent"
+        default 80
+        range 0 100
+
+    choice SPEECH_POLICY_DEFAULT_MODE
+        prompt "Default speech policy mode"
+        default SPEECH_POLICY_DEFAULT_MODE_EXPLORE
+        help
+            Safety mode only emits high-priority warnings. Explore mode emits
+            useful scene context. QA mode keeps safety warnings while question
+            answering is active.
+
+        config SPEECH_POLICY_DEFAULT_MODE_SAFETY
+            bool "Safety"
+
+        config SPEECH_POLICY_DEFAULT_MODE_EXPLORE
+            bool "Explore"
+
+        config SPEECH_POLICY_DEFAULT_MODE_QA
+            bool "QA"
+    endchoice
+
+    config SPEECH_SEMANTICS_ENABLE_CLOUD_LLM
+        bool "Call cloud LLM from semantic scene updates"
+        default y
+        depends on CLOUD_LLM_ENABLE
+        help
+            Queue a throttled cloud LLM prompt after a scene update is emitted.
+            Local safety events are still emitted immediately through the speech
+            policy layer.
+
+    config SPEECH_SEMANTICS_CLOUD_MIN_INTERVAL_MS
+        int "Minimum interval between scene LLM calls"
+        default 15000
+        range 3000 300000
+        depends on SPEECH_SEMANTICS_ENABLE_CLOUD_LLM
+
+    config SPEECH_SEMANTICS_CLOUD_NAV_MAX_CHINESE_CHARS
+        int "Target Chinese characters in navigation LLM prompt"
+        default 18
+        range 8 40
+        depends on SPEECH_SEMANTICS_ENABLE_CLOUD_LLM
+        help
+            Navigation and obstacle prompts should be concise because they are
+            played while the user is moving. This is a target, not a hard
+            truncation limit.
+
+endmenu

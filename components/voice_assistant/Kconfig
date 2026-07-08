@@ -1,0 +1,15 @@
+menu "Voice Assistant"
+
+    config VOICE_ASSISTANT_ENABLE
+        bool "Enable voice assistant event pipeline"
+        default y
+
+    config VOICE_ASSISTANT_ENABLE_BOOT_READY_EVENT
+        bool "Emit voice assistant ready event at boot"
+        default y
+
+    config VOICE_ASSISTANT_DEFAULT_WAKE_WORD
+        string "Default wake word"
+        default "nihao_shijie"
+
+endmenu

@@ -1,0 +1,47 @@
+menu "Voice Input"
+
+    choice VOICE_INPUT_BACKEND
+        prompt "Voice input backend"
+        default VOICE_INPUT_BACKEND_MOCK
+        help
+            Select mock input for builds without microphone hardware. Select I2S
+            when an INMP441/SPH0645 style digital microphone is connected.
+
+        config VOICE_INPUT_BACKEND_MOCK
+            bool "Mock silent input"
+
+        config VOICE_INPUT_BACKEND_I2S
+            bool "I2S digital microphone"
+    endchoice
+
+    config VOICE_INPUT_SAMPLE_RATE
+        int "PCM sample rate"
+        default 16000
+        range 8000 48000
+
+    config VOICE_INPUT_BITS_PER_SAMPLE
+        int "PCM bits per sample"
+        default 16
+        range 16 32
+
+    config VOICE_INPUT_I2S_PORT
+        int "I2S peripheral index"
+        default 0
+        range 0 2
+
+    config VOICE_INPUT_I2S_BCLK_GPIO
+        int "I2S microphone BCLK/SCK GPIO"
+        default 42
+        range -1 54
+
+    config VOICE_INPUT_I2S_WS_GPIO
+        int "I2S microphone WS/LRCLK GPIO"
+        default 2
+        range -1 54
+
+    config VOICE_INPUT_I2S_DIN_GPIO
+        int "I2S microphone DIN/SD GPIO"
+        default 1
+        range -1 54
+
+endmenu

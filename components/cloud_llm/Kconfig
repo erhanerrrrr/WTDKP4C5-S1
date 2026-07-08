@@ -1,0 +1,86 @@
+menu "Cloud LLM"
+
+    config CLOUD_LLM_ENABLE
+        bool "Enable cloud LLM client"
+        default y
+        help
+            Enable a small HTTP client used to call a cloud large language model
+            after network connectivity is available.
+
+    config CLOUD_LLM_ENABLE_BOOT_TEST
+        bool "Call LLM once after boot when IP is available"
+        default n
+        help
+            Sends a short test prompt after Wi-Fi gets an IP address. Keep this
+            disabled unless API endpoint, model, and API key are configured locally.
+
+    config CLOUD_LLM_API_BASE_URL
+        string "LLM API base URL"
+        default "https://api.openai.com/v1/responses"
+        help
+            Full HTTPS endpoint for the LLM request. The default uses an
+            OpenAI Responses-compatible endpoint, but this can point to a
+            compatible proxy or another provider.
+
+    choice CLOUD_LLM_API_FORMAT
+        prompt "LLM API request format"
+        default CLOUD_LLM_API_FORMAT_RESPONSES
+        help
+            Select the JSON request format expected by the configured endpoint.
+
+        config CLOUD_LLM_API_FORMAT_RESPONSES
+            bool "OpenAI Responses API"
+
+        config CLOUD_LLM_API_FORMAT_CHAT_COMPLETIONS
+            bool "OpenAI-compatible Chat Completions API"
+            help
+                Use this for providers such as DeepSeek with /chat/completions.
+    endchoice
+
+    config CLOUD_LLM_MODEL
+        string "LLM model name"
+        default "gpt-4.1-mini"
+
+    config CLOUD_LLM_SYSTEM_PROMPT
+        string "LLM system prompt"
+        default "你是视障出行辅助设备的语音助手。请只回复一段自然中文，优先简短、明确、可朗读；用户要求详细介绍时可以适当展开。"
+        help
+            Instruction sent with Chat Completions requests. Responses API
+            requests still place this instruction in the input text.
+
+    config CLOUD_LLM_MAX_TOKENS
+        int "Maximum LLM output tokens"
+        default 160
+        range 16 2048
+
+    config CLOUD_LLM_CHAT_THINKING_TYPE
+        string "Chat Completions thinking type"
+        default ""
+        depends on CLOUD_LLM_API_FORMAT_CHAT_COMPLETIONS
+        help
+            Optional provider-specific thinking mode. Leave empty for generic
+            OpenAI-compatible providers. For DeepSeek, use "disabled" for lower
+            latency voice prompts, or "enabled" when detailed reasoning is useful.
+
+    config CLOUD_LLM_API_KEY
+        string "LLM API key"
+        default ""
+        help
+            Local-only secret used in the Authorization bearer header. Do not
+            commit a generated sdkconfig containing a real key.
+
+    config CLOUD_LLM_BOOT_TEST_PROMPT
+        string "Boot test prompt"
+        default "Reply in one short Chinese sentence: hello world."
+
+    config CLOUD_LLM_HTTP_TIMEOUT_MS
+        int "HTTP timeout in milliseconds"
+        default 20000
+        range 1000 120000
+
+    config CLOUD_LLM_MAX_RESPONSE_BYTES
+        int "Maximum response bytes"
+        default 4096
+        range 512 32768
+
+endmenu

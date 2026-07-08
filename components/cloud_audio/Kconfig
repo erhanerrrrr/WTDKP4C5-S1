@@ -1,0 +1,115 @@
+menu "Cloud Audio"
+
+    config CLOUD_AUDIO_ENABLE
+        bool "Enable cloud audio client"
+        default y
+        help
+            Enables board-side cloud TTS playback and microphone upload helpers.
+
+    config CLOUD_AUDIO_ENABLE_TTS_PLAYBACK
+        bool "Play cloud TTS audio on board"
+        default y
+        depends on CLOUD_AUDIO_ENABLE
+
+    choice CLOUD_AUDIO_TTS_PROVIDER
+        prompt "Cloud TTS provider protocol"
+        default CLOUD_AUDIO_TTS_PROVIDER_MIMO
+        depends on CLOUD_AUDIO_ENABLE_TTS_PLAYBACK
+
+        config CLOUD_AUDIO_TTS_PROVIDER_MIMO
+            bool "MiMo chat-completions audio.data"
+
+        config CLOUD_AUDIO_TTS_PROVIDER_RAW_WAV
+            bool "Custom endpoint returns raw WAV"
+    endchoice
+
+    config CLOUD_AUDIO_TTS_URL
+        string "TTS HTTP URL"
+        default "https://api.xiaomimimo.com/v1/chat/completions"
+        depends on CLOUD_AUDIO_ENABLE_TTS_PLAYBACK
+
+    config CLOUD_AUDIO_TTS_API_KEY
+        string "TTS API key"
+        default ""
+        depends on CLOUD_AUDIO_ENABLE_TTS_PLAYBACK
+        help
+            Local-only secret. Do not commit a generated sdkconfig containing a real key.
+
+    config CLOUD_AUDIO_TTS_MODEL
+        string "TTS model"
+        default "mimo-v2.5-tts"
+        depends on CLOUD_AUDIO_ENABLE_TTS_PLAYBACK
+
+    config CLOUD_AUDIO_TTS_VOICE
+        string "TTS voice id"
+        default "bingtang"
+        depends on CLOUD_AUDIO_ENABLE_TTS_PLAYBACK
+
+    config CLOUD_AUDIO_TTS_STYLE
+        string "TTS style prompt"
+        default "Read clearly and calmly for a blind travel assistant."
+        depends on CLOUD_AUDIO_ENABLE_TTS_PLAYBACK
+
+    config CLOUD_AUDIO_ENABLE_TTS_BOOT_TEST
+        bool "Speak one TTS sample at boot"
+        default n
+        depends on CLOUD_AUDIO_ENABLE_TTS_PLAYBACK
+        help
+            Development-only test. After Wi-Fi gets an IP address, submit one
+            short TTS request and play it through the I2S speaker.
+
+    config CLOUD_AUDIO_TTS_BOOT_TEST_TEXT
+        string "Boot TTS test text"
+        default "你好，世界。当前正在测试云端语音合成。"
+        depends on CLOUD_AUDIO_ENABLE_TTS_BOOT_TEST
+
+    config CLOUD_AUDIO_HTTP_TIMEOUT_MS
+        int "Cloud audio HTTP timeout"
+        default 45000
+        range 1000 120000
+
+    config CLOUD_AUDIO_MAX_RESPONSE_BYTES
+        int "Maximum cloud audio response bytes"
+        default 262144
+        range 32768 1048576
+
+    config CLOUD_AUDIO_ENABLE_MIC_UPLOAD
+        bool "Enable microphone upload helper"
+        default y
+        depends on CLOUD_AUDIO_ENABLE
+
+    config CLOUD_AUDIO_MIC_UPLOAD_URL
+        string "Microphone upload HTTP URL"
+        default ""
+        depends on CLOUD_AUDIO_ENABLE_MIC_UPLOAD
+        help
+            Generic JSON endpoint. The board posts base64 WAV audio and expects a text field.
+
+    config CLOUD_AUDIO_MIC_UPLOAD_API_KEY
+        string "Microphone upload API key"
+        default ""
+        depends on CLOUD_AUDIO_ENABLE_MIC_UPLOAD
+
+    config CLOUD_AUDIO_MIC_RECORD_MS
+        int "Default microphone recording duration"
+        default 3000
+        range 500 15000
+        depends on CLOUD_AUDIO_ENABLE_MIC_UPLOAD
+
+    config CLOUD_AUDIO_ENABLE_MIC_BOOT_TEST
+        bool "Record and upload microphone audio once after boot"
+        default n
+        depends on CLOUD_AUDIO_ENABLE_MIC_UPLOAD
+        help
+            Development-only test. After microphone GPIOs and upload URL are
+            configured, this records a short WAV and uploads it once after boot.
+
+    config CLOUD_AUDIO_FORWARD_TRANSCRIPT_TO_ASSISTANT
+        bool "Forward microphone transcript to voice assistant"
+        default y
+        depends on CLOUD_AUDIO_ENABLE_MIC_UPLOAD
+        help
+            When microphone upload returns recognized text, submit it as a user
+            question. This connects ASR text to the photo question-answer chain.
+
+endmenu

@@ -1,6 +1,7 @@
 #include "yolo_vehicle_debug.hpp"
 
 #include <inttypes.h>
+#include <exception>
 #include <list>
 #include <new>
 #include <stdio.h>
@@ -15,6 +16,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "speech_semantics.h"
 
 static const char *TAG = "yolo_vehicle";
 
@@ -24,6 +26,8 @@ static constexpr int64_t YOLO_VEHICLE_IDLE_LOG_INTERVAL_US = 10 * 1000 * 1000;
 static constexpr int64_t YOLO_VEHICLE_HIT_LOG_INTERVAL_US = 2 * 1000 * 1000;
 static constexpr int64_t YOLO_VEHICLE_CN_ALERT_INTERVAL_US = 2 * 1000 * 1000;
 static constexpr int64_t YOLO_VEHICLE_PENDING_REFRESH_INTERVAL_US = 100 * 1000;
+static constexpr int64_t YOLO_VEHICLE_ACCEPT_INTERVAL_US = 1000 * 1000;
+static constexpr int64_t YOLO_VEHICLE_PRESSURE_LOG_INTERVAL_US = 5 * 1000 * 1000;
 static constexpr uint32_t YOLO_VEHICLE_POST_INFER_YIELD_MS = 30;
 static constexpr size_t RGB565_BYTES_PER_PIXEL = 2;
 static constexpr uint32_t YOLO_VEHICLE_TASK_STACK_BYTES = 16 * 1024;
@@ -36,6 +40,8 @@ static bool s_short_frame_warned = false;
 static int64_t s_next_idle_log_us = 0;
 static int64_t s_next_hit_log_us = 0;
 static int64_t s_next_cn_alert_us = 0;
+static int64_t s_next_accept_us = 0;
+static int64_t s_next_pressure_log_us = 0;
 
 static SemaphoreHandle_t s_frame_lock = nullptr;
 static TaskHandle_t s_task_handle = nullptr;
@@ -50,6 +56,17 @@ static int64_t s_ready_submit_us = 0;
 static int64_t s_next_pending_refresh_us = 0;
 static uint32_t s_overwritten_pending_frames = 0;
 static bool s_worker_started_log = false;
+
+static void log_yolo_pressure(const char *stage)
+{
+    ESP_LOGI(TAG,
+             "[YOLO][PRESSURE] %s: SRAM free=%u KB largest=%u KB, PSRAM free=%u KB largest=%u KB",
+             stage ? stage : "unknown",
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
+             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024),
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024),
+             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) / 1024));
+}
 
 static bool is_vehicle_category(int category)
 {
@@ -268,6 +285,10 @@ static void print_chinese_vehicle_alerts(const std::list<dl::detect::result_t> &
     }
 
     s_next_cn_alert_us = now_us + YOLO_VEHICLE_CN_ALERT_INTERVAL_US;
+
+    speech_vision_observation_t vision = {};
+    vision.object = SPEECH_OBJECT_VEHICLE;
+    vision.frame_width = width;
     for (int direction = 0; direction < 3; direction++) {
         const dl::detect::result_t *target = best_targets[direction];
         if (target == nullptr) {
@@ -277,6 +298,26 @@ static void print_chinese_vehicle_alerts(const std::list<dl::detect::result_t> &
         printf("%s有%s\r\n",
                box_direction_name_zh(direction),
                vehicle_category_name_zh(target->category));
+    }
+    for (int direction = 0; direction < 3; direction++) {
+        const dl::detect::result_t *target = best_targets[direction];
+        if (target == nullptr) {
+            continue;
+        }
+        vision.count++;
+        if (direction == 0) {
+            vision.left_count++;
+        } else if (direction == 2) {
+            vision.right_count++;
+        } else {
+            vision.center_count++;
+        }
+        if (target->box_area() > static_cast<int>(vision.nearest_area)) {
+            vision.nearest_area = static_cast<uint32_t>(target->box_area());
+        }
+    }
+    if (vision.count > 0) {
+        speech_semantics_submit_vision(&vision);
     }
     fflush(stdout);
 }
@@ -397,6 +438,7 @@ static void yolo_vehicle_debug_task(void *arg)
             if (s_first_run) {
                 s_first_run = false;
                 ESP_LOGI(TAG, "[YOLO] first inference may include lazy model load time");
+                log_yolo_pressure("first_infer_before");
             }
 
             dl::image::img_t img = {
@@ -409,8 +451,48 @@ static void yolo_vehicle_debug_task(void *arg)
             const int64_t infer_start_us = esp_timer_get_time();
             const uint32_t frame_age_ms =
                 submit_us > 0 ? static_cast<uint32_t>((infer_start_us - submit_us) / 1000) : 0;
-            std::list<dl::detect::result_t> &results = s_detector->run(img);
+            bool log_pressure_this_frame = false;
+            if (infer_start_us >= s_next_pressure_log_us) {
+                s_next_pressure_log_us = infer_start_us + YOLO_VEHICLE_PRESSURE_LOG_INTERVAL_US;
+                log_pressure_this_frame = true;
+                log_yolo_pressure("infer_before");
+            }
+            std::list<dl::detect::result_t> *results_ptr = nullptr;
+            try {
+                results_ptr = &s_detector->run(img);
+            } catch (const std::exception &e) {
+                ESP_LOGE(TAG, "[YOLO] inference threw exception: %s; disabling YOLO worker", e.what());
+                s_init_failed = true;
+                if (xSemaphoreTake(s_frame_lock, portMAX_DELAY) == pdTRUE) {
+                    if (s_infer_buffer == buffer_index) {
+                        s_infer_buffer = -1;
+                    }
+                    s_ready_buffer = -1;
+                    xSemaphoreGive(s_frame_lock);
+                }
+                vTaskDelete(NULL);
+                return;
+            } catch (...) {
+                ESP_LOGE(TAG, "[YOLO] inference threw unknown exception; disabling YOLO worker");
+                s_init_failed = true;
+                if (xSemaphoreTake(s_frame_lock, portMAX_DELAY) == pdTRUE) {
+                    if (s_infer_buffer == buffer_index) {
+                        s_infer_buffer = -1;
+                    }
+                    s_ready_buffer = -1;
+                    xSemaphoreGive(s_frame_lock);
+                }
+                vTaskDelete(NULL);
+                return;
+            }
+            if (results_ptr == nullptr) {
+                break;
+            }
+            std::list<dl::detect::result_t> &results = *results_ptr;
             const uint32_t infer_ms = static_cast<uint32_t>((esp_timer_get_time() - infer_start_us) / 1000);
+            if (log_pressure_this_frame) {
+                log_yolo_pressure("infer_after");
+            }
 
             print_chinese_vehicle_alerts(results, s_frame_width);
 
@@ -539,6 +621,10 @@ bool yolo_vehicle_debug_submit_rgb565_frame(const void *frame,
     }
 
     const int64_t now_us = esp_timer_get_time();
+    if (now_us < s_next_accept_us) {
+        return false;
+    }
+
     TaskHandle_t task_handle = nullptr;
 
     if (xSemaphoreTake(s_frame_lock, 0) != pdTRUE) {
@@ -561,6 +647,7 @@ bool yolo_vehicle_debug_submit_rgb565_frame(const void *frame,
     s_ready_buffer = write_buffer;
     s_ready_frame_id = frame_id;
     s_ready_submit_us = now_us;
+    s_next_accept_us = now_us + YOLO_VEHICLE_ACCEPT_INTERVAL_US;
     s_next_pending_refresh_us = now_us + YOLO_VEHICLE_PENDING_REFRESH_INTERVAL_US;
     task_handle = s_task_handle;
 
