@@ -49,6 +49,7 @@ esp_err_t speech_semantics_init(void);
 void speech_semantics_submit_vision(const speech_vision_observation_t *vision);
 void speech_semantics_submit_distance(const speech_distance_observation_t *distance);
 void speech_semantics_submit_front_distance_mm(uint16_t front_mm);
+void speech_semantics_get_recent_context(char *out, size_t out_size);
 
 const char *speech_semantics_object_to_string(speech_object_t object);
 const char *speech_semantics_direction_to_string(speech_direction_t direction);

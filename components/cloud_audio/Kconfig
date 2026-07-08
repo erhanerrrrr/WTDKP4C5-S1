@@ -42,8 +42,11 @@ menu "Cloud Audio"
 
     config CLOUD_AUDIO_TTS_VOICE
         string "TTS voice id"
-        default "bingtang"
+        default "moli"
         depends on CLOUD_AUDIO_ENABLE_TTS_PLAYBACK
+        help
+            Use "moli" for MiMo built-in voice 茉莉. It is converted to the
+            provider voice name in the request body.
 
     config CLOUD_AUDIO_TTS_STYLE
         string "TTS style prompt"
@@ -70,8 +73,8 @@ menu "Cloud Audio"
 
     config CLOUD_AUDIO_MAX_RESPONSE_BYTES
         int "Maximum cloud audio response bytes"
-        default 262144
-        range 32768 1048576
+        default 2097152
+        range 4096 4194304
 
     config CLOUD_AUDIO_ENABLE_MIC_UPLOAD
         bool "Enable microphone upload helper"
@@ -79,15 +82,24 @@ menu "Cloud Audio"
         depends on CLOUD_AUDIO_ENABLE
 
     config CLOUD_AUDIO_MIC_UPLOAD_URL
-        string "Microphone upload HTTP URL"
+        string "Microphone ASR HTTP URL"
+        default "https://api.xiaomimimo.com/v1/chat/completions"
+        depends on CLOUD_AUDIO_ENABLE_MIC_UPLOAD
+        help
+            MiMo ASR-compatible chat completions endpoint. The board posts
+            base64 WAV audio in input_audio.data and expects recognized text
+            in choices[0].message.content.
+
+    config CLOUD_AUDIO_MIC_UPLOAD_API_KEY
+        string "Microphone ASR API key"
         default ""
         depends on CLOUD_AUDIO_ENABLE_MIC_UPLOAD
         help
-            Generic JSON endpoint. The board posts base64 WAV audio and expects a text field.
+            Local-only secret. Configure manually with idf.py menuconfig.
 
-    config CLOUD_AUDIO_MIC_UPLOAD_API_KEY
-        string "Microphone upload API key"
-        default ""
+    config CLOUD_AUDIO_MIC_ASR_MODEL
+        string "Microphone ASR model"
+        default "mimo-v2.5-asr"
         depends on CLOUD_AUDIO_ENABLE_MIC_UPLOAD
 
     config CLOUD_AUDIO_MIC_RECORD_MS
@@ -106,10 +118,68 @@ menu "Cloud Audio"
 
     config CLOUD_AUDIO_FORWARD_TRANSCRIPT_TO_ASSISTANT
         bool "Forward microphone transcript to voice assistant"
-        default y
+        default n
         depends on CLOUD_AUDIO_ENABLE_MIC_UPLOAD
         help
             When microphone upload returns recognized text, submit it as a user
             question. This connects ASR text to the photo question-answer chain.
+
+    config CLOUD_AUDIO_FORWARD_TRANSCRIPT_TO_LLM
+        bool "Forward microphone transcript to LLM and speak answer"
+        default y
+        depends on CLOUD_AUDIO_ENABLE_MIC_UPLOAD
+        help
+            Full voice flow: microphone ASR transcript -> cloud LLM answer ->
+            cloud TTS playback.
+
+    config CLOUD_AUDIO_WAKE_PHRASE
+        string "Voice question wake phrase"
+        default "我想问"
+        depends on CLOUD_AUDIO_FORWARD_TRANSCRIPT_TO_LLM
+        help
+            ASR text must contain this phrase before it is forwarded to the LLM.
+            This prevents speaker playback from being treated as a question.
+
+    config CLOUD_AUDIO_ENABLE_AUTO_WAKE_LISTEN
+        bool "Always listen for wake phrase after Wi-Fi connects"
+        default y
+        depends on CLOUD_AUDIO_FORWARD_TRANSCRIPT_TO_LLM
+        help
+            After the board gets an IP address, periodically records short audio,
+            sends it to ASR, and only continues to LLM/TTS when the wake phrase
+            is recognized. Non-wake transcripts are ignored silently.
+
+    config CLOUD_AUDIO_WAKE_LISTEN_RECORD_MS
+        int "Auto wake listening recording duration"
+        default 3000
+        range 1000 8000
+        depends on CLOUD_AUDIO_ENABLE_AUTO_WAKE_LISTEN
+
+    config CLOUD_AUDIO_WAKE_LISTEN_INTERVAL_MS
+        int "Auto wake listening idle interval"
+        default 5000
+        range 100 10000
+        depends on CLOUD_AUDIO_ENABLE_AUTO_WAKE_LISTEN
+
+    config CLOUD_AUDIO_WAKE_LISTEN_SILENCE_MS
+        int "Auto wake continuation silence stop time"
+        default 1000
+        range 300 3000
+        depends on CLOUD_AUDIO_ENABLE_AUTO_WAKE_LISTEN
+        help
+            After the wake phrase is detected, continue recording until this
+            much continuous silence is observed.
+
+    config CLOUD_AUDIO_WAKE_LISTEN_MAX_EXTRA_MS
+        int "Auto wake maximum continuation duration"
+        default 10000
+        range 1000 20000
+        depends on CLOUD_AUDIO_ENABLE_AUTO_WAKE_LISTEN
+
+    config CLOUD_AUDIO_WAKE_LISTEN_SILENCE_THRESHOLD
+        int "Auto wake silence mean-absolute threshold"
+        default 700
+        range 50 5000
+        depends on CLOUD_AUDIO_ENABLE_AUTO_WAKE_LISTEN
 
 endmenu

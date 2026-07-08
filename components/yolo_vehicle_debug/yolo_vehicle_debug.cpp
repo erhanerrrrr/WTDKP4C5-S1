@@ -8,7 +8,6 @@
 #include <string.h>
 #include <vector>
 
-#include "coco_detect.hpp"
 #include "dl_image_define.hpp"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -16,26 +15,33 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "pedestrian_detect.hpp"
+#include "runtime_gate.h"
+#include "speech_player.h"
 #include "speech_semantics.h"
 
-static const char *TAG = "yolo_vehicle";
+static const char *TAG = "pico_detect";
 
-static constexpr float YOLO_VEHICLE_MIN_CONFIDENCE = 0.50f;
+static constexpr float YOLO_VEHICLE_MIN_CONFIDENCE = 0.70f;
 static constexpr float YOLO_VEHICLE_NMS_THRESHOLD = 0.70f;
+static constexpr float YOLO_VEHICLE_MAX_BOX_AREA_RATIO = 0.70f;
 static constexpr int64_t YOLO_VEHICLE_IDLE_LOG_INTERVAL_US = 10 * 1000 * 1000;
 static constexpr int64_t YOLO_VEHICLE_HIT_LOG_INTERVAL_US = 2 * 1000 * 1000;
 static constexpr int64_t YOLO_VEHICLE_CN_ALERT_INTERVAL_US = 2 * 1000 * 1000;
 static constexpr int64_t YOLO_VEHICLE_PENDING_REFRESH_INTERVAL_US = 100 * 1000;
 static constexpr int64_t YOLO_VEHICLE_ACCEPT_INTERVAL_US = 1000 * 1000;
 static constexpr int64_t YOLO_VEHICLE_PRESSURE_LOG_INTERVAL_US = 5 * 1000 * 1000;
+static constexpr uint32_t YOLO_VEHICLE_FIRST_INFER_DELAY_MS = 1500;
 static constexpr uint32_t YOLO_VEHICLE_POST_INFER_YIELD_MS = 30;
 static constexpr size_t RGB565_BYTES_PER_PIXEL = 2;
 static constexpr uint32_t YOLO_VEHICLE_TASK_STACK_BYTES = 16 * 1024;
 static constexpr UBaseType_t YOLO_VEHICLE_TASK_PRIORITY = 3;
 
-static COCODetect *s_detector = nullptr;
+static PedestrianDetect *s_detector = nullptr;
 static bool s_init_failed = false;
 static bool s_first_run = true;
+static bool s_warmup_prepared = false;
+static bool s_warmup_done = false;
 static bool s_short_frame_warned = false;
 static int64_t s_next_idle_log_us = 0;
 static int64_t s_next_hit_log_us = 0;
@@ -68,81 +74,49 @@ static void log_yolo_pressure(const char *stage)
              static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) / 1024));
 }
 
+static void emit_yolo_ready_prompt(void)
+{
+    speech_player_emit_event(
+        "tts_request",
+        "{\"text\":\"\\u89c6\\u89c9\\u8bc6\\u522b\\u5df2\\u5c31\\u7eea\\u3002\","
+        "\"source\":\"yolo_vehicle\",\"route\":\"cloud_tts\",\"priority\":\"normal\","
+        "\"key\":\"yolo_ready\"}");
+}
+
+static void finish_yolo_warmup(bool ready)
+{
+    if (s_warmup_done) {
+        return;
+    }
+    s_warmup_done = true;
+    runtime_gate_set_yolo_warmup_active(false);
+    runtime_gate_set_yolo_warmup_done();
+    if (ready) {
+        emit_yolo_ready_prompt();
+    }
+}
+
 static bool is_vehicle_category(int category)
 {
-    switch (category) {
-    case 1: // bicycle
-    case 2: // car
-    case 3: // motorcycle
-    case 5: // bus
-    case 6: // train
-    case 7: // truck
-        return true;
-    default:
-        return false;
-    }
+    (void)category;
+    return true;
 }
 
 static const char *vehicle_category_name(int category)
 {
-    switch (category) {
-    case 1:
-        return "bicycle";
-    case 2:
-        return "car";
-    case 3:
-        return "motorcycle";
-    case 5:
-        return "bus";
-    case 6:
-        return "train";
-    case 7:
-        return "truck";
-    default:
-        return "unknown";
-    }
+    (void)category;
+    return "pedestrian";
 }
 
 static const char *vehicle_category_name_zh(int category)
 {
-    switch (category) {
-    case 1:
-        return "自行车";
-    case 2:
-        return "汽车";
-    case 3:
-        return "摩托车";
-    case 5:
-        return "公交车";
-    case 6:
-        return "火车";
-    case 7:
-        return "卡车";
-    default:
-        return "目标";
-    }
+    (void)category;
+    return "??";
 }
 
 static const char *coco_category_name(int category)
 {
-    static const char *const names[] = {
-        "person", "bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck",
-        "boat", "traffic light", "fire hydrant", "stop sign", "parking meter", "bench",
-        "bird", "cat", "dog", "horse", "sheep", "cow", "elephant", "bear", "zebra",
-        "giraffe", "backpack", "umbrella", "handbag", "tie", "suitcase", "frisbee",
-        "skis", "snowboard", "sports ball", "kite", "baseball bat", "baseball glove",
-        "skateboard", "surfboard", "tennis racket", "bottle", "wine glass", "cup",
-        "fork", "knife", "spoon", "bowl", "banana", "apple", "sandwich", "orange",
-        "broccoli", "carrot", "hot dog", "pizza", "donut", "cake", "chair", "couch",
-        "potted plant", "bed", "dining table", "toilet", "tv", "laptop", "mouse",
-        "remote", "keyboard", "cell phone", "microwave", "oven", "toaster", "sink",
-        "refrigerator", "book", "clock", "vase", "scissors", "teddy bear", "hair drier",
-        "toothbrush",
-    };
-    if (category < 0 || static_cast<size_t>(category) >= (sizeof(names) / sizeof(names[0]))) {
-        return "unknown";
-    }
-    return names[category];
+    return vehicle_category_name(category);
 }
 
 static int box_direction_index(const std::vector<int> &box, uint16_t width)
@@ -152,13 +126,25 @@ static int box_direction_index(const std::vector<int> &box, uint16_t width)
     }
 
     const int center_x = (box[0] + box[2]) / 2;
-    if (center_x < width / 3) {
+    const int center_min = width / 4;
+    const int center_max = (width * 3) / 4;
+    if (center_x < center_min) {
         return 0;
     }
-    if (center_x > (width * 2) / 3) {
+    if (center_x > center_max) {
         return 2;
     }
     return 1;
+}
+
+static bool is_oversized_detection(const dl::detect::result_t &result, uint16_t width, uint16_t height)
+{
+    if (width == 0 || height == 0) {
+        return false;
+    }
+    const int frame_area = (int)width * (int)height;
+    return frame_area > 0 &&
+           result.box_area() > (int)(frame_area * YOLO_VEHICLE_MAX_BOX_AREA_RATIO);
 }
 
 static const char *box_direction_name_zh(int direction)
@@ -258,7 +244,7 @@ static void print_chinese_vehicle_alerts(const std::list<dl::detect::result_t> &
     const dl::detect::result_t *best_targets[3] = {};
     for (const auto &result : results) {
         if (result.score < YOLO_VEHICLE_MIN_CONFIDENCE || !is_vehicle_category(result.category) ||
-            result.box.size() < 4) {
+            result.box.size() < 4 || is_oversized_detection(result, width, s_frame_height)) {
             continue;
         }
 
@@ -287,7 +273,7 @@ static void print_chinese_vehicle_alerts(const std::list<dl::detect::result_t> &
     s_next_cn_alert_us = now_us + YOLO_VEHICLE_CN_ALERT_INTERVAL_US;
 
     speech_vision_observation_t vision = {};
-    vision.object = SPEECH_OBJECT_VEHICLE;
+    vision.object = SPEECH_OBJECT_PEDESTRIAN;
     vision.frame_width = width;
     for (int direction = 0; direction < 3; direction++) {
         const dl::detect::result_t *target = best_targets[direction];
@@ -336,7 +322,7 @@ static void log_detection_results(const std::list<dl::detect::result_t> &results
             top_result = &result;
         }
         if (result.score < YOLO_VEHICLE_MIN_CONFIDENCE || !is_vehicle_category(result.category) ||
-            result.box.size() < 4) {
+            result.box.size() < 4 || is_oversized_detection(result, width, s_frame_height)) {
             continue;
         }
         vehicle_count++;
@@ -358,7 +344,7 @@ static void log_detection_results(const std::list<dl::detect::result_t> &results
         if (top_result != nullptr) {
             ESP_LOGI(TAG,
                      "[YOLO] frame=%" PRIu32 " infer_ms=%" PRIu32
-                     " age_ms=%" PRIu32 " raw=%u vehicles=%" PRIu32
+                     " age_ms=%" PRIu32 " raw=%u pedestrians=%" PRIu32
                      " top=%s(category=%d, conf=%.2f) overwritten=%" PRIu32,
                      frame_id,
                      infer_ms,
@@ -372,7 +358,7 @@ static void log_detection_results(const std::list<dl::detect::result_t> &results
         } else {
             ESP_LOGI(TAG,
                      "[YOLO] frame=%" PRIu32 " infer_ms=%" PRIu32
-                     " age_ms=%" PRIu32 " raw=0 vehicles=0 overwritten=%" PRIu32,
+                     " age_ms=%" PRIu32 " raw=0 pedestrians=0 overwritten=%" PRIu32,
                      frame_id,
                      infer_ms,
                      frame_age_ms,
@@ -386,7 +372,7 @@ static void log_detection_results(const std::list<dl::detect::result_t> &results
 
     for (const auto &result : results) {
         if (result.score < YOLO_VEHICLE_MIN_CONFIDENCE || !is_vehicle_category(result.category) ||
-            result.box.size() < 4) {
+            result.box.size() < 4 || is_oversized_detection(result, width, s_frame_height)) {
             continue;
         }
 
@@ -439,6 +425,9 @@ static void yolo_vehicle_debug_task(void *arg)
                 s_first_run = false;
                 ESP_LOGI(TAG, "[YOLO] first inference may include lazy model load time");
                 log_yolo_pressure("first_infer_before");
+                ESP_LOGI(TAG, "[YOLO] delaying first inference for startup stabilization: %" PRIu32 " ms",
+                         YOLO_VEHICLE_FIRST_INFER_DELAY_MS);
+                vTaskDelay(pdMS_TO_TICKS(YOLO_VEHICLE_FIRST_INFER_DELAY_MS));
             }
 
             dl::image::img_t img = {
@@ -458,11 +447,16 @@ static void yolo_vehicle_debug_task(void *arg)
                 log_yolo_pressure("infer_before");
             }
             std::list<dl::detect::result_t> *results_ptr = nullptr;
+            const bool first_inference = !s_warmup_done;
+            if (first_inference) {
+                runtime_gate_set_yolo_warmup_active(true);
+            }
             try {
                 results_ptr = &s_detector->run(img);
             } catch (const std::exception &e) {
                 ESP_LOGE(TAG, "[YOLO] inference threw exception: %s; disabling YOLO worker", e.what());
                 s_init_failed = true;
+                finish_yolo_warmup(false);
                 if (xSemaphoreTake(s_frame_lock, portMAX_DELAY) == pdTRUE) {
                     if (s_infer_buffer == buffer_index) {
                         s_infer_buffer = -1;
@@ -475,6 +469,7 @@ static void yolo_vehicle_debug_task(void *arg)
             } catch (...) {
                 ESP_LOGE(TAG, "[YOLO] inference threw unknown exception; disabling YOLO worker");
                 s_init_failed = true;
+                finish_yolo_warmup(false);
                 if (xSemaphoreTake(s_frame_lock, portMAX_DELAY) == pdTRUE) {
                     if (s_infer_buffer == buffer_index) {
                         s_infer_buffer = -1;
@@ -486,7 +481,11 @@ static void yolo_vehicle_debug_task(void *arg)
                 return;
             }
             if (results_ptr == nullptr) {
+                finish_yolo_warmup(false);
                 break;
+            }
+            if (first_inference) {
+                finish_yolo_warmup(true);
             }
             std::list<dl::detect::result_t> &results = *results_ptr;
             const uint32_t infer_ms = static_cast<uint32_t>((esp_timer_get_time() - infer_start_us) / 1000);
@@ -524,17 +523,17 @@ esp_err_t yolo_vehicle_debug_init(void)
         return ESP_FAIL;
     }
 
-    s_detector = new (std::nothrow) COCODetect(COCODetect::YOLO11N_320_S8_V1);
+    s_detector = new (std::nothrow) PedestrianDetect(nullptr, PedestrianDetect::PICO_S8_V1);
     if (s_detector == nullptr) {
         s_init_failed = true;
-        ESP_LOGE(TAG, "[YOLO] failed to allocate COCODetect wrapper");
+        ESP_LOGE(TAG, "[PICO] failed to allocate PedestrianDetect wrapper");
         return ESP_ERR_NO_MEM;
     }
 
     s_detector->set_score_thr(YOLO_VEHICLE_MIN_CONFIDENCE);
     s_detector->set_nms_thr(YOLO_VEHICLE_NMS_THRESHOLD);
     ESP_LOGI(TAG,
-             "[YOLO] vehicle detector ready: model=YOLO11N_320_S8_V1 min_conf=%.2f mode=async-latest"
+             "[PICO] pedestrian detector ready: model=pedestrian_detect_pico_s8_v1 min_conf=%.2f mode=async-latest"
              " pending_refresh_ms=%" PRId64 " hit_log_ms=%" PRId64
              " post_yield_ms=%" PRIu32 " free_internal=%u free_spiram=%u",
              static_cast<double>(YOLO_VEHICLE_MIN_CONFIDENCE),
@@ -543,19 +542,26 @@ esp_err_t yolo_vehicle_debug_init(void)
              YOLO_VEHICLE_POST_INFER_YIELD_MS,
              static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
              static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)));
-    ESP_LOGI(TAG, "[YOLO] vehicle categories: bicycle, car, motorcycle, bus, train, truck");
+    ESP_LOGI(TAG, "[PICO] detector category: pedestrian");
     return ESP_OK;
 }
 
 esp_err_t yolo_vehicle_debug_start_rgb565(uint16_t width, uint16_t height)
 {
+    if (!s_warmup_prepared && !s_warmup_done) {
+        s_warmup_prepared = true;
+        runtime_gate_prepare_yolo_warmup();
+    }
+
     esp_err_t ret = yolo_vehicle_debug_init();
     if (ret != ESP_OK) {
+        finish_yolo_warmup(false);
         return ret;
     }
 
     ret = ensure_frame_storage(width, height);
     if (ret != ESP_OK) {
+        finish_yolo_warmup(false);
         return ret;
     }
 
@@ -571,6 +577,7 @@ esp_err_t yolo_vehicle_debug_start_rgb565(uint16_t width, uint16_t height)
                                       &s_task_handle);
     if (task_ret != pdPASS) {
         s_task_handle = nullptr;
+        finish_yolo_warmup(false);
         ESP_LOGE(TAG, "[YOLO] failed to create async worker task");
         return ESP_ERR_NO_MEM;
     }

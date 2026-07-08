@@ -172,10 +172,14 @@ speech_policy_decision_t speech_policy_evaluate_scene(const speech_policy_scene_
 
     const int64_t now_us = esp_timer_get_time();
     const bool same = strcmp(signature, s_last_signature) == 0;
+    if (same && decision.priority <= SPEECH_POLICY_PRIORITY_NORMAL) {
+        decision.suppression_reason = "still_present_normal";
+        return decision;
+    }
     const int64_t min_interval_us =
         decision.priority == SPEECH_POLICY_PRIORITY_CRITICAL ? 600000 :
-        decision.priority == SPEECH_POLICY_PRIORITY_HIGH ? 1200000 :
-        3500000;
+        decision.priority == SPEECH_POLICY_PRIORITY_HIGH ? 10000000 :
+        10000000;
 
     if (same && now_us - s_last_emit_us < min_interval_us) {
         decision.suppression_reason = "duplicate";

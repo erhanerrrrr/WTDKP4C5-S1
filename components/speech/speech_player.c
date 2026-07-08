@@ -40,6 +40,7 @@ static speech_player_event_handler_t s_event_handler;
 static void *s_event_handler_ctx;
 static QueueHandle_t s_sample_queue;
 static TaskHandle_t s_player_task;
+static volatile bool s_playing;
 
 static void speech_player_task(void *arg)
 {
@@ -285,21 +286,49 @@ esp_err_t speech_player_play_sample_async(speech_sample_t sample)
     return ESP_OK;
 }
 
+esp_err_t speech_player_play_sample_priority_async(speech_sample_t sample)
+{
+    ESP_RETURN_ON_FALSE(s_initialized, ESP_ERR_INVALID_STATE, TAG, "speech player is not initialized");
+    ESP_RETURN_ON_FALSE(s_sample_queue != NULL, ESP_ERR_INVALID_STATE, TAG, "speech queue is not ready");
+
+    xQueueReset(s_sample_queue);
+    if (xQueueSendToFront(s_sample_queue, &sample, 0) != pdTRUE) {
+        ESP_LOGW(TAG, "priority speech sample queue failed, dropping sample=%d", (int)sample);
+        return ESP_ERR_NO_MEM;
+    }
+    return ESP_OK;
+}
+
+bool speech_player_is_busy(void)
+{
+    return s_playing || (s_sample_queue != NULL && uxQueueMessagesWaiting(s_sample_queue) > 0);
+}
+
 esp_err_t speech_player_play_wav_data(const uint8_t *wav_data, size_t wav_size)
 {
     ESP_RETURN_ON_FALSE(s_initialized, ESP_ERR_INVALID_STATE, TAG, "speech player is not initialized");
     ESP_RETURN_ON_FALSE(wav_data != NULL && wav_size > 0, ESP_ERR_INVALID_ARG, TAG, "invalid WAV data");
 
+    s_playing = true;
     wav_view_t wav;
-    ESP_RETURN_ON_ERROR(wav_parse(wav_data, wav_size, &wav), TAG, "parse WAV failed");
-    ESP_RETURN_ON_ERROR(i2s_reconfigure_for_wav(&wav), TAG, "configure I2S failed");
+    esp_err_t err = wav_parse(wav_data, wav_size, &wav);
+    if (err != ESP_OK) {
+        s_playing = false;
+        ESP_RETURN_ON_ERROR(err, TAG, "parse WAV failed");
+    }
+    err = i2s_reconfigure_for_wav(&wav);
+    if (err != ESP_OK) {
+        s_playing = false;
+        ESP_RETURN_ON_ERROR(err, TAG, "configure I2S failed");
+    }
 
     const int volume = CONFIG_SPEECH_PLAYER_VOLUME_PERCENT;
-    ESP_RETURN_ON_ERROR(write_stereo_chunk((const int16_t *)wav.pcm,
-                                           wav.pcm_size / sizeof(int16_t),
-                                           wav.channels,
-                                           volume),
-                        TAG, "write stereo PCM failed");
+    err = write_stereo_chunk((const int16_t *)wav.pcm,
+                             wav.pcm_size / sizeof(int16_t),
+                             wav.channels,
+                             volume);
+    s_playing = false;
+    ESP_RETURN_ON_ERROR(err, TAG, "write stereo PCM failed");
 
     ESP_LOGI(TAG, "played WAV, %u PCM bytes", (unsigned)wav.pcm_size);
     return ESP_OK;

@@ -17,6 +17,7 @@
 #include "freertos/event_groups.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "runtime_gate.h"
 #include "sdkconfig.h"
 
 static const char *TAG = "cloud_llm";
@@ -36,7 +37,7 @@ typedef struct {
 } response_buffer_t;
 
 typedef struct {
-    char prompt[512];
+    char prompt[1536];
     cloud_llm_response_cb_t callback;
     void *user_ctx;
 } queued_request_t;
@@ -141,7 +142,9 @@ static esp_err_t perform_text_request(const char *prompt, char **answer_out)
         return ESP_ERR_INVALID_STATE;
     }
 
-    char escaped_prompt[1024];
+    runtime_gate_wait_cloud_allowed();
+
+    char escaped_prompt[3072];
     json_escape(prompt, escaped_prompt, sizeof(escaped_prompt));
 
 #if CONFIG_CLOUD_LLM_API_FORMAT_CHAT_COMPLETIONS

@@ -23,6 +23,10 @@ static const uint16_t DISTANCE_CAUTION_MM = 2000;
 
 static speech_distance_observation_t s_distance;
 static int64_t s_last_cloud_llm_us;
+static char s_recent_context[4][192];
+static uint8_t s_recent_context_next;
+static uint8_t s_recent_context_count;
+static uint8_t s_center_pedestrian_stability_mask;
 
 const char *speech_semantics_object_to_string(speech_object_t object)
 {
@@ -166,6 +170,101 @@ static void cloud_scene_answer_cb(esp_err_t err, const char *answer, void *user_
     speech_player_emit_event("tts_request", detail);
 }
 
+static void remember_scene_context(const speech_policy_scene_t *scene,
+                                   const speech_policy_decision_t *decision)
+{
+    if (!scene || !decision) {
+        return;
+    }
+    const int64_t now_ms = esp_timer_get_time() / 1000;
+    snprintf(s_recent_context[s_recent_context_next],
+             sizeof(s_recent_context[s_recent_context_next]),
+             "t=%lldms source=%s object=%s count=%u direction=%s risk=%s advice=%s distance_mm=%d priority=%s state=%s",
+             (long long)now_ms,
+             scene->source ? scene->source : "unknown",
+             scene->object ? scene->object : "unknown",
+             scene->count,
+             scene->direction ? scene->direction : "unknown",
+             scene->risk ? scene->risk : "unknown",
+             scene->advice ? scene->advice : "notice",
+             scene->front_distance_mm,
+             speech_policy_priority_to_string(decision->priority),
+             decision->state_hint ? decision->state_hint : "unknown");
+    s_recent_context_next = (s_recent_context_next + 1) % 4;
+    if (s_recent_context_count < 4) {
+        s_recent_context_count++;
+    }
+}
+
+static void remember_context_line(const char *line)
+{
+    if (!line || line[0] == '\0') {
+        return;
+    }
+    strlcpy(s_recent_context[s_recent_context_next],
+            line,
+            sizeof(s_recent_context[s_recent_context_next]));
+    s_recent_context_next = (s_recent_context_next + 1) % 4;
+    if (s_recent_context_count < 4) {
+        s_recent_context_count++;
+    }
+}
+
+static uint8_t count_low_bits(uint8_t value)
+{
+    uint8_t count = 0;
+    while (value) {
+        count += value & 1;
+        value >>= 1;
+    }
+    return count;
+}
+
+static bool filter_pedestrian_vision_for_speech(const speech_vision_observation_t *vision)
+{
+    if (!vision || vision->object != SPEECH_OBJECT_PEDESTRIAN || vision->count == 0) {
+        return true;
+    }
+
+    const int64_t now_ms = esp_timer_get_time() / 1000;
+    const bool has_center = vision->center_count > 0;
+    const bool has_front_distance = s_distance.front_valid;
+    const uint16_t front_mm = has_front_distance ? s_distance.front_mm : 0;
+
+    if (!has_center) {
+        char line[192];
+        snprintf(line, sizeof(line),
+                 "t=%lldms source=vision object=pedestrian count=%u direction=side risk=filtered_side distance_mm=%d state=kept_context_only",
+                 (long long)now_ms,
+                 vision->count,
+                 has_front_distance ? (int)front_mm : -1);
+        remember_context_line(line);
+        ESP_LOGI(TAG, "side pedestrian kept as context only: count=%u distance_mm=%d",
+                 vision->count,
+                 has_front_distance ? (int)front_mm : -1);
+        s_center_pedestrian_stability_mask = (uint8_t)((s_center_pedestrian_stability_mask << 1) & 0x07);
+        return false;
+    }
+
+    s_center_pedestrian_stability_mask =
+        (uint8_t)(((s_center_pedestrian_stability_mask << 1) | 1U) & 0x07);
+    if (count_low_bits(s_center_pedestrian_stability_mask) < 2) {
+        char line[192];
+        snprintf(line, sizeof(line),
+                 "t=%lldms source=vision object=pedestrian count=%u direction=center risk=pending_stability distance_mm=%d state=kept_context_only",
+                 (long long)now_ms,
+                 vision->count,
+                 has_front_distance ? (int)front_mm : -1);
+        remember_context_line(line);
+        ESP_LOGI(TAG, "center pedestrian waiting for stable frames: mask=0x%02x distance_mm=%d",
+                 s_center_pedestrian_stability_mask,
+                 has_front_distance ? (int)front_mm : -1);
+        return false;
+    }
+
+    return true;
+}
+
 static void maybe_queue_cloud_scene_prompt(const speech_policy_scene_t *scene,
                                            const speech_policy_decision_t *decision)
 {
@@ -186,6 +285,8 @@ static void maybe_queue_cloud_scene_prompt(const speech_policy_scene_t *scene,
              "Output only one short paragraph. Do not use quotes, markdown, lists, explanations, or alternatives. "
              "Mode: navigation_alert. Aim for about %d Chinese characters. Prefer direction + object + action. "
              "For dangerous scenes, give the action first and do not ramble. "
+             "If you do not understand, reply exactly: 我没有理解您的意思，能再说一遍吗. "
+             "Never say 大模型没有返回有效内容 or similar internal error text. "
              "Scene: source=%s, object=%s, count=%u, direction=%s, risk=%s, advice=%s, "
              "front_distance_mm=%d, left_distance_mm=%d, right_distance_mm=%d.",
              CONFIG_SPEECH_SEMANTICS_CLOUD_NAV_MAX_CHINESE_CHARS,
@@ -216,6 +317,67 @@ static void maybe_queue_cloud_scene_prompt(const speech_policy_scene_t *scene,
 #endif
 }
 
+static bool emit_distance_template_if_needed(const speech_policy_scene_t *scene,
+                                             const speech_policy_decision_t *decision)
+{
+    if (!scene || !decision || strcmp(scene->source ? scene->source : "", "distance") != 0) {
+        return false;
+    }
+
+    if (scene->front_distance_mm == 1000) {
+        esp_err_t play_ret = speech_player_play_sample_priority_async(SPEECH_SAMPLE_OBSTACLE_ALERT);
+        if (play_ret != ESP_OK) {
+            ESP_LOGW(TAG, "queue 1m distance WAV failed: %s", esp_err_to_name(play_ret));
+        }
+        return true;
+    }
+
+    if (scene->front_distance_mm == 3000) {
+        const char *text = "前方三米内有障碍，请注意。";
+        char escaped[128];
+        char detail[256];
+        json_escape(text, escaped, sizeof(escaped));
+        snprintf(detail, sizeof(detail),
+                 "{\"text\":\"%s\",\"source\":\"distance_template\",\"route\":\"cloud_tts\","
+                 "\"priority\":\"%s\",\"interrupt\":%s,\"speak_style\":\"short_notice\"}",
+                 escaped,
+                 speech_policy_priority_to_string(decision->priority),
+                 decision->interrupt ? "true" : "false");
+        speech_player_emit_event("tts_request", detail);
+        return true;
+    }
+
+    return false;
+}
+
+static bool emit_fused_vision_template_if_needed(const speech_policy_scene_t *scene,
+                                                 const speech_policy_decision_t *decision)
+{
+    if (!scene || !decision || strcmp(scene->source ? scene->source : "", "vision") != 0) {
+        return false;
+    }
+    if (scene->front_distance_mm <= 0 || strcmp(scene->object ? scene->object : "", "pedestrian") != 0) {
+        return false;
+    }
+    if (strcmp(decision->state_hint ? decision->state_hint : "", "still_present") == 0) {
+        return true;
+    }
+
+    const int meters = scene->front_distance_mm / 1000;
+    const int decimeter = (scene->front_distance_mm % 1000) / 100;
+    char detail[256];
+    snprintf(detail, sizeof(detail),
+             "{\"text\":\"\\u524d\\u65b9%d.%d\\u7c73\\u6709\\u884c\\u4eba\\uff0c\\u8bf7\\u51cf\\u901f\\u3002\","
+             "\"source\":\"vision_distance_template\",\"route\":\"cloud_tts\","
+             "\"priority\":\"%s\",\"interrupt\":%s,\"speak_style\":\"short_action\"}",
+             meters,
+             decimeter,
+             speech_policy_priority_to_string(decision->priority),
+             decision->interrupt ? "true" : "false");
+    speech_player_emit_event("tts_request", detail);
+    return true;
+}
+
 static void emit_scene_update(const speech_vision_observation_t *vision,
                               const speech_distance_observation_t *distance,
                               const char *source)
@@ -239,6 +401,9 @@ static void emit_scene_update(const speech_vision_observation_t *vision,
         .nearest_area = vision ? vision->nearest_area : 0,
     };
     speech_policy_decision_t decision = speech_policy_evaluate_scene(&scene);
+    if (decision.should_emit) {
+        remember_scene_context(&scene, &decision);
+    }
     if (!decision.should_emit) {
         if (decision.suppression_reason) {
             ESP_LOGD(TAG, "scene update suppressed: %s", decision.suppression_reason);
@@ -276,6 +441,12 @@ static void emit_scene_update(const speech_vision_observation_t *vision,
 
     ESP_LOGI(TAG, "scene update: %s", detail);
     speech_player_emit_event("scene_update", detail);
+    if (emit_distance_template_if_needed(&scene, &decision)) {
+        return;
+    }
+    if (emit_fused_vision_template_if_needed(&scene, &decision)) {
+        return;
+    }
     if (decision.route == SPEECH_POLICY_ROUTE_LOCAL_WAV) {
         esp_err_t play_ret = speech_player_play_sample_async(SPEECH_SAMPLE_OBSTACLE_ALERT);
         if (play_ret != ESP_OK) {
@@ -289,12 +460,46 @@ esp_err_t speech_semantics_init(void)
 {
     memset(&s_distance, 0, sizeof(s_distance));
     s_last_cloud_llm_us = 0;
+    memset(s_recent_context, 0, sizeof(s_recent_context));
+    s_recent_context_next = 0;
+    s_recent_context_count = 0;
+    s_center_pedestrian_stability_mask = 0;
     return speech_policy_init();
+}
+
+void speech_semantics_get_recent_context(char *out, size_t out_size)
+{
+    if (out == NULL || out_size == 0) {
+        return;
+    }
+    out[0] = '\0';
+    if (s_recent_context_count == 0) {
+        strlcpy(out, "no recent scene context", out_size);
+        return;
+    }
+    size_t used = 0;
+    for (uint8_t i = 0; i < s_recent_context_count; i++) {
+        const uint8_t idx = (s_recent_context_next + 4 - s_recent_context_count + i) % 4;
+        int written = snprintf(out + used, out_size - used, "%s%s",
+                               used == 0 ? "" : " | ",
+                               s_recent_context[idx]);
+        if (written < 0) {
+            break;
+        }
+        if ((size_t)written >= out_size - used) {
+            used = out_size - 1;
+            break;
+        }
+        used += (size_t)written;
+    }
 }
 
 void speech_semantics_submit_vision(const speech_vision_observation_t *vision)
 {
     if (!vision || vision->count == 0) {
+        return;
+    }
+    if (!filter_pedestrian_vision_for_speech(vision)) {
         return;
     }
     emit_scene_update(vision, &s_distance, "vision");

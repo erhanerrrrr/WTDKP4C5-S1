@@ -43,14 +43,14 @@ menu "Cloud LLM"
 
     config CLOUD_LLM_SYSTEM_PROMPT
         string "LLM system prompt"
-        default "你是视障出行辅助设备的语音助手。请只回复一段自然中文，优先简短、明确、可朗读；用户要求详细介绍时可以适当展开。"
+        default "你是视障出行辅助设备的语音助手。回答必须适合直接语音播报：用自然中文，不用Markdown、列表或括号。你会收到用户语音问题和设备观察日志，日志可能包含距离、行人、障碍物、风险等级和时间。如果涉及当前环境或出行安全，必须优先结合日志，先给行动建议，再用一句话解释；距离要换算成米，例如1000毫米说成1米。长度规范：一般紧急提醒控制在15个汉字以内；一般问答控制在50字以内；介绍、解释、讲解或科普控制在100字以内。如果用户明确要求更详细，可以略微展开，但仍要分句清楚、适合朗读。如果日志与问题无关，就直接回答用户问题。如果语音识别明显不完整、词不达意或无法判断用户意图，统一回复：我没有理解您的意思，能再说一遍吗。不要回复“大模型没有返回有效内容”“大模型没有返回有效回答”“模型没有返回有效内容”等内部错误提示，不要编造。"
         help
             Instruction sent with Chat Completions requests. Responses API
             requests still place this instruction in the input text.
 
     config CLOUD_LLM_MAX_TOKENS
         int "Maximum LLM output tokens"
-        default 160
+        default 512
         range 16 2048
 
     config CLOUD_LLM_CHAT_THINKING_TYPE
@@ -80,7 +80,7 @@ menu "Cloud LLM"
 
     config CLOUD_LLM_MAX_RESPONSE_BYTES
         int "Maximum response bytes"
-        default 4096
+        default 8192
         range 512 32768
 
 endmenu

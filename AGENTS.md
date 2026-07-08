@@ -39,13 +39,22 @@ Do not commit local `sdkconfig`, `build/`, `managed_components/`, or `dependenci
 Do not modify, overwrite, clear, normalize, regenerate, or reconfigure any user
 network credentials or API keys.
 
+All API keys are user-owned immutable configuration. Future coding agents must
+not edit API key values for any reason, even when changing providers, models,
+request formats, defaults, build settings, or generated configuration files.
+If a key is missing or belongs to the wrong provider, leave the value untouched
+and give the user manual `idf.py menuconfig` instructions instead.
+
 This includes, but is not limited to:
 
 - WiFi SSID
 - WiFi password
 - DeepSeek API key
 - MiMo TTS API key
+- MiMo ASR API key
+- MiMo vision API key
 - OpenAI-compatible API keys
+- Cloud vision API key
 - Any other cloud service token, bearer token, secret, or credential
 
 Allowed actions:
@@ -60,6 +69,8 @@ Forbidden actions:
 
 - Do not edit credential values in `sdkconfig`.
 - Do not edit credential values in `sdkconfig.defaults`.
+- Do not bulk-rewrite `sdkconfig` or `sdkconfig.defaults` in a way that could
+  replace, remove, normalize, or migrate API key values.
 - Do not run commands or scripts that rewrite, erase, or replace credentials.
 - Do not print credential values in logs, summaries, diffs, or final answers.
 

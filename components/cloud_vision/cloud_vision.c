@@ -22,6 +22,7 @@
 #include "freertos/task.h"
 #include "mbedtls/base64.h"
 #include "navigation_bridge.h"
+#include "runtime_gate.h"
 #include "sdkconfig.h"
 #include "speech_player.h"
 #include "voice_assistant.h"
@@ -37,6 +38,9 @@ typedef struct {
 
 typedef struct {
     char question[384];
+    cloud_vision_answer_cb_t callback;
+    void *user_ctx;
+    bool emit_tts;
 } vision_task_arg_t;
 
 static bool s_initialized;
@@ -48,6 +52,8 @@ static uint32_t s_snapshot_width;
 static uint32_t s_snapshot_height;
 static bool s_have_snapshot;
 static int64_t s_last_snapshot_us;
+static volatile bool s_vision_request_active;
+static bool s_proactive_scan_started;
 
 static void json_escape(const char *input, char *output, size_t output_size)
 {
@@ -278,6 +284,8 @@ static esp_err_t perform_vision_request(const char *question, char **answer_out)
         return ESP_ERR_INVALID_STATE;
     }
 
+    runtime_gate_wait_cloud_allowed();
+
     uint16_t *snapshot = NULL;
     uint32_t width = 0;
     uint32_t height = 0;
@@ -306,11 +314,12 @@ static esp_err_t perform_vision_request(const char *question, char **answer_out)
     json_escape(CONFIG_CLOUD_VISION_SYSTEM_PROMPT, escaped_prompt, sizeof(escaped_prompt));
 
     const int body_len = snprintf(NULL, 0,
-                                  "{\"model\":\"%s\",\"instructions\":\"%s\","
-                                  "\"input\":[{\"role\":\"user\",\"content\":["
-                                  "{\"type\":\"input_text\",\"text\":\"%s\"},"
-                                  "{\"type\":\"input_image\",\"image_url\":\"data:image/jpeg;base64,%s\"}"
-                                  "]}]}",
+                                  "{\"model\":\"%s\",\"messages\":["
+                                  "{\"role\":\"system\",\"content\":\"%s\"},"
+                                  "{\"role\":\"user\",\"content\":["
+                                  "{\"type\":\"text\",\"text\":\"%s\"},"
+                                  "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/jpeg;base64,%s\"}}"
+                                  "]}],\"stream\":false,\"max_completion_tokens\":512}",
                                   CONFIG_CLOUD_VISION_MODEL, escaped_prompt, escaped_question, image_b64);
     char *body = (char *)heap_caps_malloc(body_len + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (body == NULL) {
@@ -321,11 +330,12 @@ static esp_err_t perform_vision_request(const char *question, char **answer_out)
         return ESP_ERR_NO_MEM;
     }
     snprintf(body, body_len + 1,
-             "{\"model\":\"%s\",\"instructions\":\"%s\","
-             "\"input\":[{\"role\":\"user\",\"content\":["
-             "{\"type\":\"input_text\",\"text\":\"%s\"},"
-             "{\"type\":\"input_image\",\"image_url\":\"data:image/jpeg;base64,%s\"}"
-             "]}]}",
+             "{\"model\":\"%s\",\"messages\":["
+             "{\"role\":\"system\",\"content\":\"%s\"},"
+             "{\"role\":\"user\",\"content\":["
+             "{\"type\":\"text\",\"text\":\"%s\"},"
+             "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/jpeg;base64,%s\"}}"
+             "]}],\"stream\":false,\"max_completion_tokens\":512}",
              CONFIG_CLOUD_VISION_MODEL, escaped_prompt, escaped_question, image_b64);
     free(image_b64);
 
@@ -354,10 +364,10 @@ static esp_err_t perform_vision_request(const char *question, char **answer_out)
         return ESP_FAIL;
     }
 
-    char auth_header[256];
-    snprintf(auth_header, sizeof(auth_header), "Bearer %s", CONFIG_CLOUD_VISION_API_KEY);
     esp_http_client_set_header(client, "Content-Type", "application/json");
-    esp_http_client_set_header(client, "Authorization", auth_header);
+    esp_http_client_set_header(client, "Accept", "application/json");
+    esp_http_client_set_header(client, "Accept-Encoding", "identity");
+    esp_http_client_set_header(client, "api-key", CONFIG_CLOUD_VISION_API_KEY);
     esp_http_client_set_post_field(client, body, body_len);
 
     ESP_LOGI(TAG, "calling vision endpoint: %s model=%s snapshot=%" PRIu32 "x%" PRIu32 " jpeg=%u bytes",
@@ -393,15 +403,91 @@ static void vision_task(void *arg)
     if (err == ESP_OK) {
         ESP_LOGI(TAG, "vision answer: %s", answer ? answer : "");
         voice_assistant_emit_answer(answer ? answer : "");
-        emit_tts_answer(answer);
+        if (task_arg->callback) {
+            task_arg->callback(ESP_OK, answer ? answer : "", task_arg->user_ctx);
+        }
+        if (task_arg->emit_tts) {
+            emit_tts_answer(answer);
+        }
     } else {
         ESP_LOGW(TAG, "vision request failed: %s", esp_err_to_name(err));
+        if (task_arg->callback) {
+            task_arg->callback(err, NULL, task_arg->user_ctx);
+        }
     }
 
     free(answer);
     free(task_arg);
+    s_vision_request_active = false;
     vTaskDelete(NULL);
 }
+
+#if CONFIG_CLOUD_VISION_ENABLE_PROACTIVE_SCAN
+static bool cloud_vision_has_snapshot(void)
+{
+    if (s_frame_mutex == NULL) {
+        return false;
+    }
+    if (xSemaphoreTake(s_frame_mutex, pdMS_TO_TICKS(20)) != pdTRUE) {
+        return false;
+    }
+    bool ready = s_have_snapshot && s_snapshot != NULL && s_snapshot_width > 0 && s_snapshot_height > 0;
+    xSemaphoreGive(s_frame_mutex);
+    return ready;
+}
+
+static void proactive_scan_task(void *arg)
+{
+    (void)arg;
+    bool warned_missing_key = false;
+
+    xEventGroupWaitBits(s_event_group, CLOUD_VISION_GOT_IP_BIT, pdFALSE, pdTRUE, portMAX_DELAY);
+    runtime_gate_wait_yolo_warmup_done();
+    ESP_LOGI(TAG, "proactive street scan started: interval_ms=%d",
+             CONFIG_CLOUD_VISION_PROACTIVE_SCAN_INTERVAL_MS);
+
+    while (true) {
+        vTaskDelay(pdMS_TO_TICKS(CONFIG_CLOUD_VISION_PROACTIVE_SCAN_INTERVAL_MS));
+
+        if (CONFIG_CLOUD_VISION_API_KEY[0] == '\0') {
+            if (!warned_missing_key) {
+                ESP_LOGW(TAG, "proactive street scan disabled until CLOUD_VISION_API_KEY is configured");
+                warned_missing_key = true;
+            }
+            continue;
+        }
+        if (s_vision_request_active || speech_player_is_busy()) {
+            ESP_LOGI(TAG, "proactive street scan skipped because audio or vision is busy");
+            continue;
+        }
+        if (!cloud_vision_has_snapshot()) {
+            ESP_LOGI(TAG, "proactive street scan skipped because no camera snapshot is ready");
+            continue;
+        }
+
+        esp_err_t ret = cloud_vision_ask_current_frame_async(
+            "主动扫街：请说当前画面中最重要的环境信息。"
+            "如果有出行风险，明确说怎么走，例如慢行、靠左、停下确认。"
+            "如果没有明显风险，也要给用户正在扫街的现场感。"
+            "控制在80到100个汉字，不要说根据图片，不要列清单。");
+        if (ret != ESP_OK) {
+            ESP_LOGW(TAG, "queue proactive street scan failed: %s", esp_err_to_name(ret));
+        }
+    }
+}
+
+static void start_proactive_scan_task(void)
+{
+    if (s_proactive_scan_started) {
+        return;
+    }
+    if (xTaskCreate(proactive_scan_task, "vision_scan", 4096, NULL, 2, NULL) == pdPASS) {
+        s_proactive_scan_started = true;
+    } else {
+        ESP_LOGW(TAG, "failed to create proactive street scan task");
+    }
+}
+#endif
 
 static char *extract_question_from_detail(const char *detail_json)
 {
@@ -539,19 +625,39 @@ esp_err_t cloud_vision_update_frame_rgb565(const uint16_t *pixels, uint32_t widt
 esp_err_t cloud_vision_ask_current_frame_async(const char *question)
 {
 #if CONFIG_CLOUD_VISION_ENABLE
+    return cloud_vision_ask_current_frame_callback_async(question, NULL, NULL);
+#else
+    (void)question;
+    return ESP_ERR_NOT_SUPPORTED;
+#endif
+}
+
+esp_err_t cloud_vision_ask_current_frame_callback_async(const char *question,
+                                                        cloud_vision_answer_cb_t callback,
+                                                        void *user_ctx)
+{
+#if CONFIG_CLOUD_VISION_ENABLE
     ESP_RETURN_ON_FALSE(s_initialized, ESP_ERR_INVALID_STATE, TAG, "cloud vision is not initialized");
     ESP_RETURN_ON_FALSE(question && question[0] != '\0', ESP_ERR_INVALID_ARG, TAG, "empty question");
+    ESP_RETURN_ON_FALSE(!s_vision_request_active, ESP_ERR_INVALID_STATE, TAG, "cloud vision request is busy");
 
     vision_task_arg_t *task_arg = (vision_task_arg_t *)calloc(1, sizeof(vision_task_arg_t));
     ESP_RETURN_ON_FALSE(task_arg != NULL, ESP_ERR_NO_MEM, TAG, "vision task allocation failed");
     strlcpy(task_arg->question, question, sizeof(task_arg->question));
+    task_arg->callback = callback;
+    task_arg->user_ctx = user_ctx;
+    task_arg->emit_tts = callback == NULL;
+    s_vision_request_active = true;
     if (xTaskCreate(vision_task, "cloud_vision", 12288, task_arg, 4, NULL) != pdPASS) {
+        s_vision_request_active = false;
         free(task_arg);
         return ESP_ERR_NO_MEM;
     }
     return ESP_OK;
 #else
     (void)question;
+    (void)callback;
+    (void)user_ctx;
     return ESP_ERR_NOT_SUPPORTED;
 #endif
 }
@@ -574,6 +680,9 @@ esp_err_t cloud_vision_init(void)
 
     voice_assistant_register_event_handler(voice_event_handler, NULL);
     s_initialized = true;
+#if CONFIG_CLOUD_VISION_ENABLE_PROACTIVE_SCAN
+    start_proactive_scan_task();
+#endif
     ESP_LOGI(TAG, "cloud vision client ready");
 #endif
     return ESP_OK;

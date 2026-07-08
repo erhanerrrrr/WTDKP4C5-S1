@@ -36,11 +36,13 @@
 #include "apps.h"
 #include "speech_player.h"
 #include "speech_semantics.h"
+#include "voice_input.h"
 #include "voice_assistant.h"
 #include "cloud_llm.h"
 #include "cloud_audio.h"
 #include "cloud_vision.h"
 #include "navigation_bridge.h"
+#include "runtime_gate.h"
 
 #if CONFIG_EXAMPLE_ENABLE_TINYF_LASER
 #include "tinyf_laser.h"
@@ -128,13 +130,90 @@ static void llm_test_response_cb(esp_err_t err, const char *answer, void *user_c
         return;
     }
 
-    emit_mimo_tts_test_text("llm_answer", answer && answer[0] ? answer : "大模型没有返回有效内容。");
+    emit_mimo_tts_test_text("llm_answer", answer && answer[0] ? answer : "我没有理解您的意思，能再说一遍吗");
+}
+
+static void vision_test_response_cb(esp_err_t err, const char *answer, void *user_ctx)
+{
+    (void)user_ctx;
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "serial test vision failed: %s", esp_err_to_name(err));
+        emit_mimo_tts_test_text("vision_failed", "图片识别测试失败，请查看串口日志。");
+        return;
+    }
+
+    ESP_LOGI(TAG, "serial test vision answer: %s", answer && answer[0] ? answer : "(empty)");
+    emit_mimo_tts_test_text("vision_answer", answer && answer[0] ? answer : "我没有理解您的意思，能再说一遍吗");
+}
+
+static void mic_test_response_cb(esp_err_t err, const char *text, void *user_ctx)
+{
+    (void)user_ctx;
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "serial test microphone upload failed: %s", esp_err_to_name(err));
+        emit_mimo_tts_test_text("mic_failed", "语音输入测试失败，请查看串口日志。");
+        return;
+    }
+
+    ESP_LOGI(TAG, "serial test microphone transcript: %s", text && text[0] ? text : "(empty)");
+    if (text == NULL || text[0] == '\0') {
+        emit_mimo_tts_test_text("mic_empty", "语音输入没有识别到有效文本。");
+    }
+}
+
+static void mic_level_test_task(void *arg)
+{
+    (void)arg;
+    constexpr size_t kChunkSamples = 512;
+    constexpr int kChunks = (CONFIG_VOICE_INPUT_SAMPLE_RATE * 3) / kChunkSamples;
+    int16_t samples[kChunkSamples];
+    uint32_t peak = 0;
+    uint64_t abs_sum = 0;
+    size_t total_samples = 0;
+
+    esp_err_t err = voice_input_start();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "microphone level test start failed: %s", esp_err_to_name(err));
+        emit_mimo_tts_test_text("mic_level_failed", "麦克风电平测试启动失败，请查看串口日志。");
+        vTaskDelete(NULL);
+        return;
+    }
+
+    ESP_LOGI(TAG, "microphone level test started: rate=%dHz duration=3s",
+             CONFIG_VOICE_INPUT_SAMPLE_RATE);
+    for (int i = 0; i < kChunks; i++) {
+        size_t samples_read = 0;
+        err = voice_input_read(samples, kChunkSamples, &samples_read, 1000);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "microphone level test read failed: %s", esp_err_to_name(err));
+            break;
+        }
+        for (size_t j = 0; j < samples_read; j++) {
+            int32_t v = samples[j];
+            uint32_t mag = (uint32_t)(v < 0 ? -v : v);
+            if (mag > peak) {
+                peak = mag;
+            }
+            abs_sum += mag;
+        }
+        total_samples += samples_read;
+    }
+
+    voice_input_stop();
+    uint32_t mean_abs = total_samples > 0 ? (uint32_t)(abs_sum / total_samples) : 0;
+    ESP_LOGI(TAG, "microphone level test done: samples=%u mean_abs=%u peak=%u",
+             static_cast<unsigned>(total_samples),
+             static_cast<unsigned>(mean_abs),
+             static_cast<unsigned>(peak));
+    emit_mimo_tts_test_text("mic_level_done",
+                            peak > 500 ? "麦克风检测到声音输入。" : "麦克风电平偏低，请检查接线和供电。");
+    vTaskDelete(NULL);
 }
 
 static void print_serial_test_help(void)
 {
     ESP_LOGI(TAG,
-             "Serial test commands: test status | test tts | test llm | test pedestrian_left | "
+             "Serial test commands: test status | test tts | test mic_level | test mic | test llm | test vision | test pedestrian_left | "
              "test pedestrian_center | test vehicle_right | test light_red | test light_green | "
              "test turn_left | test turn_right | test obstacle");
 }
@@ -160,7 +239,31 @@ static void handle_serial_test_command(char *line)
         return;
     }
     if (strcmp(line, "test tts") == 0 || strcmp(line, "test hello") == 0) {
-        emit_mimo_tts_test_text("tts", "正在测试云端语音合成，当前使用小米 MiMo 音色。");
+        emit_mimo_tts_test_text("tts", "正在测试云端语音合成，当前使用小米 MiMo 茉莉音色。");
+        return;
+    }
+    if (strcmp(line, "test mic") == 0 || strcmp(line, "test voice") == 0) {
+        const cloud_audio_record_request_t request = {
+            .duration_ms = CONFIG_CLOUD_AUDIO_MIC_RECORD_MS,
+            .callback = mic_test_response_cb,
+            .user_ctx = NULL,
+        };
+        ESP_LOGI(TAG, "serial test microphone recording for %d ms", CONFIG_CLOUD_AUDIO_MIC_RECORD_MS);
+        esp_err_t ret = cloud_audio_record_and_upload_async(&request);
+        if (ret != ESP_OK) {
+            ESP_LOGW(TAG, "queue serial test microphone failed: %s", esp_err_to_name(ret));
+            if (ret != ESP_ERR_INVALID_RESPONSE) {
+                emit_mimo_tts_test_text("mic_queue_failed", "语音输入测试没有成功排队，请确认录音上传接口已经配置。");
+            }
+        }
+        return;
+    }
+    if (strcmp(line, "test mic_level") == 0 || strcmp(line, "test mic level") == 0) {
+        BaseType_t ret = xTaskCreate(mic_level_test_task, "mic_level", 4096, NULL, 4, NULL);
+        if (ret != pdPASS) {
+            ESP_LOGW(TAG, "failed to create microphone level test task");
+            emit_mimo_tts_test_text("mic_level_queue_failed", "麦克风电平测试没有成功启动。");
+        }
         return;
     }
     if (strcmp(line, "test pedestrian_left") == 0) {
@@ -205,6 +308,17 @@ static void handle_serial_test_command(char *line)
         if (ret != ESP_OK) {
             ESP_LOGW(TAG, "queue serial test LLM failed: %s", esp_err_to_name(ret));
             emit_mimo_tts_test_text("llm_queue_failed", "大模型测试没有成功排队，请确认网络已经连接。");
+        }
+        return;
+    }
+    if (strcmp(line, "test vision") == 0 || strcmp(line, "test image") == 0) {
+        esp_err_t ret = cloud_vision_ask_current_frame_callback_async(
+            "请根据当前摄像头画面，用一句中文说明前方最重要的出行信息。",
+            vision_test_response_cb,
+            NULL);
+        if (ret != ESP_OK) {
+            ESP_LOGW(TAG, "queue serial test vision failed: %s", esp_err_to_name(ret));
+            emit_mimo_tts_test_text("vision_queue_failed", "图片识别测试没有成功排队，请确认摄像头、网络和视觉接口配置。");
         }
         return;
     }
@@ -613,8 +727,7 @@ static constexpr int CAMERA_STREAM_BUFFER_COUNT = 4;
 static constexpr uint32_t CAMERA_STREAM_WIDTH = 640;
 static constexpr uint32_t CAMERA_STREAM_HEIGHT = 480;
 static constexpr uint32_t CAMERA_STREAM_PIXFMT = V4L2_PIX_FMT_RGB565;
-// Temporarily keep camera capture alive but skip YOLO model loading while testing the speech/cloud audio chain.
-static constexpr bool CAMERA_ENABLE_YOLO_INFERENCE = false;
+static constexpr bool CAMERA_ENABLE_YOLO_INFERENCE = true;
 static constexpr uint32_t CAMERA_PREVIEW_LCD_WIDTH = BSP_LCD_H_RES;
 static constexpr uint32_t CAMERA_PREVIEW_LCD_HEIGHT = BSP_LCD_V_RES;
 static constexpr uint32_t CAMERA_PREVIEW_DRAW_WIDTH = BSP_LCD_H_RES;
@@ -1347,6 +1460,13 @@ static esp_err_t capture_camera_stream_preview(void)
             flush_camera_preview_to_lcd(frame_count, copy_ms, preview_framebuffer);
         }
 
+        if (CAMERA_STREAM_PIXFMT == V4L2_PIX_FMT_RGB565) {
+            cloud_vision_update_frame_rgb565((const uint16_t *)buffers[buf.index],
+                                             CAMERA_STREAM_WIDTH,
+                                             CAMERA_STREAM_HEIGHT,
+                                             buf.bytesused);
+        }
+
         if (CAMERA_ENABLE_YOLO_INFERENCE && CAMERA_STREAM_PIXFMT == V4L2_PIX_FMT_RGB565) {
             yolo_vehicle_debug_submit_rgb565_frame(buffers[buf.index],
                                                    buf.bytesused,
@@ -1513,6 +1633,13 @@ extern "C" void app_main(void)
     ESP_ERROR_CHECK(err);
     log_runtime_pressure("nvs_ready");
 
+#if CONFIG_EXAMPLE_CAMERA_STREAM_TEST
+    if (CAMERA_ENABLE_YOLO_INFERENCE && CAMERA_STREAM_PIXFMT == V4L2_PIX_FMT_RGB565) {
+        runtime_gate_prepare_yolo_warmup();
+        ESP_LOGI(TAG, "YOLO warmup gate armed before cloud/audio tasks");
+    }
+#endif
+
 #if CONFIG_EXAMPLE_HEADLESS_MODE && CONFIG_EXAMPLE_WIFI_AUTO_CONNECT
     esp_err_t wifi_ret = start_headless_wifi();
     if (wifi_ret != ESP_OK && wifi_ret != ESP_ERR_INVALID_STATE) {
@@ -1591,6 +1718,9 @@ extern "C" void app_main(void)
 #if CONFIG_EXAMPLE_CAMERA_STREAM_TEST
     if (!network_ready_for_sensors) {
         ESP_LOGW(TAG, "Skipping camera startup until Wi-Fi IP is available");
+        if (CAMERA_ENABLE_YOLO_INFERENCE && CAMERA_STREAM_PIXFMT == V4L2_PIX_FMT_RGB565) {
+            runtime_gate_set_yolo_warmup_done();
+        }
     } else {
     esp_log_level_set("csi_video", ESP_LOG_WARN);
     esp_log_level_set("imx219", ESP_LOG_WARN);
@@ -1611,8 +1741,8 @@ extern "C" void app_main(void)
     ESP_LOGI(TAG, "Headless mode: skipping display and Brookesia startup");
 #else
     lvgl_port_cfg_t lvgl_cfg = ESP_LVGL_PORT_INIT_CONFIG();
-    // FreeType的gray_convert_glyph函数在栈上分配约16KB缓冲区,需要增加任务栈大小
-    lvgl_cfg.task_stack = 32 * 1024;  // 增加到32KB以支持FreeType渲染
+    // FreeType gray_convert_glyph allocates about 16 KB on stack, so keep LVGL task stack larger.
+    lvgl_cfg.task_stack = 32 * 1024;
 
     bsp_display_cfg_t cfg = {
         .lvgl_port_cfg = lvgl_cfg,
@@ -1686,6 +1816,9 @@ extern "C" void app_main(void)
     esp_err_t camera_ret = start_camera_stream_test();
     if (camera_ret != ESP_OK) {
         ESP_LOGE(TAG, "Camera stream test did not start: %s", esp_err_to_name(camera_ret));
+        if (CAMERA_ENABLE_YOLO_INFERENCE && CAMERA_STREAM_PIXFMT == V4L2_PIX_FMT_RGB565) {
+            runtime_gate_set_yolo_warmup_done();
+        }
     }
     log_runtime_pressure("camera_start_after");
     }
