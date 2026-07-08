@@ -19,6 +19,7 @@
 #include "esp_check.h"
 #include "esp_heap_caps.h"
 #include "driver/ppa.h"
+#include "cloud_vision.h"
 #include "speech_player.h"
 #include "speech_semantics.h"
 
@@ -247,6 +248,24 @@ bool Camera::run(void)
         }
 
     }, LV_EVENT_CLICKED, this);
+
+#if CONFIG_EXAMPLE_CAMERA_BOOT_DETECT_PEDESTRIAN
+    xEventGroupSetBits(camera_event_group, CAMERA_EVENT_PED_DETECT);
+    xEventGroupClearBits(camera_event_group, CAMERA_EVENT_HUMAN_DETECT);
+    lv_label_set_text(btn_label, "Pedestrian \n   Detect");
+    lv_obj_add_flag(ui_ButtonCameraShotBtn, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(ui_PanelCameraShotControlBg, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(_img_album, LV_OBJ_FLAG_HIDDEN);
+    _screen_index = SCREEN_CAMERA_AI;
+#elif CONFIG_EXAMPLE_CAMERA_BOOT_DETECT_FACE
+    xEventGroupClearBits(camera_event_group, CAMERA_EVENT_PED_DETECT);
+    xEventGroupSetBits(camera_event_group, CAMERA_EVENT_HUMAN_DETECT);
+    lv_label_set_text(btn_label, "    Face \n   Detect");
+    lv_obj_add_flag(ui_ButtonCameraShotBtn, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(ui_PanelCameraShotControlBg, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(_img_album, LV_OBJ_FLAG_HIDDEN);
+    _screen_index = SCREEN_CAMERA_AI;
+#endif
 
     return true;
 }
@@ -498,6 +517,15 @@ static void camera_video_frame_operation(uint8_t *camera_buf, uint8_t camera_buf
     // Check if AI detection is needed
     EventBits_t current_bits = xEventGroupGetBits(camera_event_group);
     bool is_detect_mode = current_bits & (CAMERA_EVENT_PED_DETECT | CAMERA_EVENT_HUMAN_DETECT);
+
+    esp_err_t vision_frame_ret = cloud_vision_update_frame_rgb565(reinterpret_cast<const uint16_t*>(camera_buf),
+                                                                  camera_buf_hes,
+                                                                  camera_buf_ves,
+                                                                  camera_buf_len);
+    if (vision_frame_ret != ESP_OK && vision_frame_ret != ESP_ERR_NOT_SUPPORTED &&
+        vision_frame_ret != ESP_ERR_INVALID_STATE) {
+        ESP_LOGW(TAG, "cloud vision snapshot update failed: %s", esp_err_to_name(vision_frame_ret));
+    }
     
     if (is_detect_mode) {
         // Process input frame

@@ -120,6 +120,12 @@ def fallback_prompt(event: dict[str, Any]) -> str:
     if name == "hello_world":
         return str(detail.get("text") or TEXT_HELLO_WORLD)
 
+    if name in {"tts_request", "cloud_scene_answer"}:
+        text = detail.get("text")
+        if isinstance(text, str) and text.strip():
+            return text.strip()
+        return TEXT_NOTICE_NEW_SCENE
+
     if name == "scene_update":
         obj = str(detail.get("object") or "unknown")
         direction = str(detail.get("direction") or "unknown")
@@ -457,14 +463,18 @@ def speak_event(event: dict[str, Any], text: str, args: argparse.Namespace) -> N
     if args.no_speak:
         return
 
+    detail = event_detail(event)
+    route = str(detail.get("route") or "")
     if args.use_wav_library:
         key = common_phrase_key(event)
-        if key:
+        if key and route != "cloud_tts":
             wav = speech_wav_path(args.wav_library_dir, args.voice_profile, key)
             if wav.exists():
                 print(f"[bridge] WAV library hit: {wav}", flush=True)
                 play_wav_windows(wav)
                 return
+        elif route == "cloud_tts":
+            print("[bridge] policy route=cloud_tts, skipping WAV library", flush=True)
 
     if args.tts_provider == "custom":
         wav = synthesize_custom_tts(text, args)
@@ -503,6 +513,7 @@ def iter_lines(args: argparse.Namespace):
             'SPEECH_EVENT {"event":"vision_detected","detail":{"object":"pedestrian","count":1,"left":0,"center":1,"right":0}}',
             'SPEECH_EVENT {"event":"vision_detected","detail":{"object":"pedestrian","count":2,"left":1,"center":0,"right":1}}',
             'SPEECH_EVENT {"event":"scene_update","detail":{"object":"obstacle","direction":"center","count":0,"front_distance_mm":800,"risk":"warning","advice":"turn_left"}}',
+            'SPEECH_EVENT {"event":"tts_request","detail":{"text":"\\u524d\\u65b9\\u6709\\u884c\\u4eba\\uff0c\\u8bf7\\u51cf\\u901f","source":"cloud_llm","route":"cloud_tts","priority":"normal"}}',
         ]
         while True:
             for line in samples:
@@ -569,7 +580,13 @@ def main() -> int:
             continue
 
         key = common_phrase_key(event)
-        print(f"[speech] key={key or '-'} text={text}", flush=True)
+        detail = event_detail(event)
+        policy_bits = []
+        for field in ("priority", "interrupt", "route", "speak_style", "state_hint"):
+            if field in detail:
+                policy_bits.append(f"{field}={detail[field]}")
+        policy = " ".join(policy_bits)
+        print(f"[speech] key={key or '-'} {policy} text={text}", flush=True)
         speak_event(event, text, args)
         last_text = text
         last_spoken_at = now

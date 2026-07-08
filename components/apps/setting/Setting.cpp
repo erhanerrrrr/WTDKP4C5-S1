@@ -19,6 +19,9 @@
 #include "ui/ui.h"
 #include "Setting.hpp"
 #include "app_sntp.h"
+#include "cloud_llm.h"
+#include "cloud_vision.h"
+#include "navigation_bridge.h"
 
 #include "esp_brookesia_versions.h"
 
@@ -76,8 +79,32 @@ static EventGroupHandle_t s_wifi_event_group;
 
 static char st_wifi_ssid[32];
 static char st_wifi_password[64];
+static bool s_wifi_auto_connect_active;
 
 static uint8_t base_mac_addr[6] = {0};
+
+static esp_err_t start_configured_wifi_connection(void)
+{
+#if CONFIG_EXAMPLE_WIFI_AUTO_CONNECT
+    if (CONFIG_EXAMPLE_WIFI_AUTO_CONNECT_SSID[0] == '\0') {
+        ESP_LOGW(TAG, "Wi-Fi autoconnect is enabled but SSID is empty; configure it with idf.py menuconfig");
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    wifi_config_t wifi_config = {};
+    strlcpy((char *)wifi_config.sta.ssid, CONFIG_EXAMPLE_WIFI_AUTO_CONNECT_SSID, sizeof(wifi_config.sta.ssid));
+    strlcpy((char *)wifi_config.sta.password, CONFIG_EXAMPLE_WIFI_AUTO_CONNECT_PASSWORD, sizeof(wifi_config.sta.password));
+    strlcpy(st_wifi_ssid, CONFIG_EXAMPLE_WIFI_AUTO_CONNECT_SSID, sizeof(st_wifi_ssid));
+    strlcpy(st_wifi_password, CONFIG_EXAMPLE_WIFI_AUTO_CONNECT_PASSWORD, sizeof(st_wifi_password));
+
+    ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_STA, &wifi_config), TAG, "set Wi-Fi config failed");
+    ESP_LOGI(TAG, "Connecting to configured Wi-Fi SSID:%s", st_wifi_ssid);
+    s_wifi_auto_connect_active = true;
+    return esp_wifi_connect();
+#else
+    return ESP_ERR_NOT_SUPPORTED;
+#endif
+}
 static char mac_str[18] = {0};
 
 static lv_obj_t* panel_wifi_btn[SCAN_LIST_SIZE];
@@ -482,7 +509,13 @@ esp_err_t AppSettings::initWifi()
     }
 
     ESP_ERROR_CHECK(esp_netif_init());
-    esp_event_loop_create_default();
+    esp_err_t event_loop_ret = esp_event_loop_create_default();
+    if (event_loop_ret != ESP_OK && event_loop_ret != ESP_ERR_INVALID_STATE) {
+        ESP_ERROR_CHECK(event_loop_ret);
+    }
+    cloud_llm_notify_network_stack_ready();
+    cloud_vision_notify_network_stack_ready();
+    navigation_bridge_notify_network_stack_ready();
     esp_netif_t *sta_netif = esp_netif_create_default_wifi_sta();
     assert(sta_netif);
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
@@ -497,6 +530,13 @@ esp_err_t AppSettings::initWifi()
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_start());
+
+#if CONFIG_EXAMPLE_WIFI_AUTO_CONNECT
+    esp_err_t connect_ret = start_configured_wifi_connection();
+    if (connect_ret != ESP_OK && connect_ret != ESP_ERR_INVALID_STATE) {
+        ESP_LOGW(TAG, "configured Wi-Fi connection did not start: %s", esp_err_to_name(connect_ret));
+    }
+#endif
 
     return ESP_OK;
 }
@@ -747,7 +787,8 @@ void AppSettings::wifiConnectTask(void *arg)
     ESP_ERROR_CHECK(esp_wifi_start());
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config) );
 
-    ESP_LOGI(TAG, "SSID:%s, password:%s.", wifi_config.sta.ssid, wifi_config.sta.password);
+    s_wifi_auto_connect_active = false;
+    ESP_LOGI(TAG, "SSID:%s, password:<hidden>.", wifi_config.sta.ssid);
     esp_wifi_connect();
 
     EventBits_t bits = xEventGroupWaitBits(s_wifi_event_group,
@@ -802,11 +843,19 @@ void AppSettings::wifiEventHandler(void* arg, esp_event_base_t event_base, int32
 
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_CONNECTED) {
         xEventGroupSetBits(s_wifi_event_group, WIFI_EVENT_CONNECTED);
-        ESP_LOGI(TAG, "connected to ap SSID:%s, password:%s.", st_wifi_ssid, st_wifi_password);
+        ESP_LOGI(TAG, "connected to ap SSID:%s.", st_wifi_ssid);
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
         xEventGroupClearBits(s_wifi_event_group, WIFI_EVENT_CONNECTED);
-        ESP_LOGI(TAG, "disconnected from ap SSID:%s, password:%s.", st_wifi_ssid, st_wifi_password);
-        memset(st_wifi_ssid, 0, sizeof(st_wifi_ssid));
+        ESP_LOGI(TAG, "disconnected from ap SSID:%s.", st_wifi_ssid);
+#if CONFIG_EXAMPLE_WIFI_AUTO_RECONNECT
+        if (s_wifi_auto_connect_active && st_wifi_ssid[0] != '\0') {
+            ESP_LOGI(TAG, "reconnecting configured Wi-Fi");
+            esp_wifi_connect();
+        } else
+#endif
+        {
+            memset(st_wifi_ssid, 0, sizeof(st_wifi_ssid));
+        }
 
         // app->back();
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_SCAN_DONE) {

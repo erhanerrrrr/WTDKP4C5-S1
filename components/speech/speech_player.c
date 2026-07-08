@@ -28,6 +28,14 @@ typedef struct {
 
 static i2s_chan_handle_t s_i2s_tx;
 static bool s_initialized;
+static speech_player_event_handler_t s_event_handler;
+static void *s_event_handler_ctx;
+
+void speech_player_register_event_handler(speech_player_event_handler_t handler, void *user_ctx)
+{
+    s_event_handler = handler;
+    s_event_handler_ctx = user_ctx;
+}
 
 void speech_player_emit_event(const char *event, const char *detail_json)
 {
@@ -41,9 +49,10 @@ void speech_player_emit_event(const char *event, const char *detail_json)
 
     printf("SPEECH_EVENT {\"event\":\"%s\",\"detail\":%s}\n", event, detail_json);
 #else
-    (void)event;
-    (void)detail_json;
 #endif
+    if (s_event_handler != NULL) {
+        s_event_handler(event, detail_json, s_event_handler_ctx);
+    }
 }
 
 static uint16_t read_le16(const uint8_t *p)
@@ -169,6 +178,14 @@ esp_err_t speech_player_play_sample(speech_sample_t sample)
         return ESP_ERR_INVALID_ARG;
     }
 
+    return speech_player_play_wav_data(wav_data, wav_size);
+}
+
+esp_err_t speech_player_play_wav_data(const uint8_t *wav_data, size_t wav_size)
+{
+    ESP_RETURN_ON_FALSE(s_initialized, ESP_ERR_INVALID_STATE, TAG, "speech player is not initialized");
+    ESP_RETURN_ON_FALSE(wav_data != NULL && wav_size > 0, ESP_ERR_INVALID_ARG, TAG, "invalid WAV data");
+
     wav_view_t wav;
     ESP_RETURN_ON_ERROR(wav_parse(wav_data, wav_size, &wav), TAG, "parse WAV failed");
     ESP_RETURN_ON_ERROR(i2s_reconfigure_for_wav(&wav), TAG, "configure I2S failed");
@@ -201,7 +218,7 @@ esp_err_t speech_player_play_sample(speech_sample_t sample)
                             TAG, "write I2S failed");
     }
 
-    ESP_LOGI(TAG, "played sample %d, %u bytes", sample, (unsigned)wav.pcm_size);
+    ESP_LOGI(TAG, "played WAV, %u PCM bytes", (unsigned)wav.pcm_size);
     return ESP_OK;
 }
 

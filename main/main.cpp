@@ -6,6 +6,8 @@
 
 #include <inttypes.h>
 #include <stdio.h>
+#include <algorithm>
+#include <list>
 #include <string.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -17,11 +19,15 @@
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
 #include "driver/ledc.h"
+#include "esp_check.h"
 #include "esp_err.h"
+#include "esp_event.h"
 #include "esp_heap_caps.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_log.h"
+#include "esp_netif.h"
 #include "esp_timer.h"
+#include "esp_wifi.h"
 #include "esp_cam_sensor_xclk.h"
 #include "nvs_flash.h"
 #include "sdkconfig.h"
@@ -30,8 +36,15 @@
 #include "apps.h"
 #include "speech_player.h"
 #include "speech_semantics.h"
+#include "voice_assistant.h"
+#include "cloud_llm.h"
+#include "cloud_audio.h"
+#include "cloud_vision.h"
+#include "navigation_bridge.h"
 
 #if CONFIG_EXAMPLE_CAMERA_STREAM_TEST
+#include "camera/app_pedestrian_detect.h"
+#include "dl_detect_base.hpp"
 #include "esp_video_device.h"
 #include "esp_video_isp_ioctl.h"
 #include "esp_video_init.h"
@@ -40,6 +53,109 @@
 #endif
 
 static const char *TAG = "app_main";
+
+#if CONFIG_EXAMPLE_HEADLESS_MODE && CONFIG_EXAMPLE_WIFI_AUTO_CONNECT
+static esp_netif_t *s_headless_sta_netif = NULL;
+static bool s_headless_sta_netif_started = false;
+
+static void headless_wifi_event_handler(void *arg, esp_event_base_t event_base,
+                                        int32_t event_id, void *event_data)
+{
+    (void)arg;
+
+    if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
+        if (s_headless_sta_netif != NULL && !s_headless_sta_netif_started) {
+            esp_netif_action_start(s_headless_sta_netif, event_base, event_id, event_data);
+            s_headless_sta_netif_started = true;
+        }
+        ESP_LOGI(TAG, "Headless Wi-Fi STA started; connecting to configured network");
+        esp_err_t ret = esp_wifi_connect();
+        if (ret != ESP_OK) {
+            ESP_LOGW(TAG, "Headless Wi-Fi connect failed to start: %s", esp_err_to_name(ret));
+        }
+    } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_CONNECTED) {
+        if (s_headless_sta_netif != NULL) {
+            esp_netif_action_connected(s_headless_sta_netif, event_base, event_id, event_data);
+        }
+        ESP_LOGI(TAG, "Headless Wi-Fi STA connected, waiting for IP");
+    } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
+        if (s_headless_sta_netif != NULL) {
+            esp_netif_action_disconnected(s_headless_sta_netif, event_base, event_id, event_data);
+        }
+        const wifi_event_sta_disconnected_t *event =
+            static_cast<const wifi_event_sta_disconnected_t *>(event_data);
+        ESP_LOGW(TAG, "Headless Wi-Fi disconnected, reason=%d", event ? event->reason : -1);
+#if CONFIG_EXAMPLE_WIFI_AUTO_RECONNECT
+        esp_err_t ret = esp_wifi_connect();
+        if (ret != ESP_OK) {
+            ESP_LOGW(TAG, "Headless Wi-Fi reconnect failed to start: %s", esp_err_to_name(ret));
+        }
+#endif
+    } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
+        const ip_event_got_ip_t *event = static_cast<const ip_event_got_ip_t *>(event_data);
+        ESP_LOGI(TAG, "Headless Wi-Fi got IP: " IPSTR, IP2STR(&event->ip_info.ip));
+    } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_STOP) {
+        if (s_headless_sta_netif != NULL && s_headless_sta_netif_started) {
+            esp_netif_action_stop(s_headless_sta_netif, event_base, event_id, event_data);
+            s_headless_sta_netif_started = false;
+        }
+    }
+}
+
+static esp_err_t start_headless_wifi(void)
+{
+    if (CONFIG_EXAMPLE_WIFI_AUTO_CONNECT_SSID[0] == '\0') {
+        ESP_LOGW(TAG, "Headless Wi-Fi autoconnect is enabled but SSID is empty");
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    ESP_RETURN_ON_ERROR(esp_netif_init(), TAG, "esp_netif_init failed");
+    esp_err_t event_loop_ret = esp_event_loop_create_default();
+    if (event_loop_ret != ESP_OK && event_loop_ret != ESP_ERR_INVALID_STATE) {
+        return event_loop_ret;
+    }
+
+    cloud_llm_notify_network_stack_ready();
+    cloud_vision_notify_network_stack_ready();
+    navigation_bridge_notify_network_stack_ready();
+
+    esp_netif_inherent_config_t esp_netif_config = ESP_NETIF_INHERENT_DEFAULT_WIFI_STA();
+    esp_netif_config.if_desc = "headless_sta";
+    esp_netif_config.route_prio = 128;
+    esp_netif_config_t netif_config = {
+        .base = &esp_netif_config,
+        .driver = NULL,
+        .stack = ESP_NETIF_NETSTACK_DEFAULT_WIFI_STA,
+    };
+    s_headless_sta_netif = esp_netif_new(&netif_config);
+    ESP_RETURN_ON_FALSE(s_headless_sta_netif != NULL, ESP_FAIL, TAG, "create Wi-Fi STA netif failed");
+    ESP_RETURN_ON_ERROR(esp_netif_attach_wifi_station(s_headless_sta_netif),
+                        TAG, "attach Wi-Fi STA netif failed");
+
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_RETURN_ON_ERROR(esp_wifi_init(&cfg), TAG, "esp_wifi_init failed");
+    ESP_RETURN_ON_ERROR(esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
+                                                            headless_wifi_event_handler, NULL, NULL),
+                        TAG, "register Wi-Fi event handler failed");
+    ESP_RETURN_ON_ERROR(esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
+                                                            headless_wifi_event_handler, NULL, NULL),
+                        TAG, "register IP event handler failed");
+
+    wifi_config_t wifi_config = {};
+    strlcpy(reinterpret_cast<char *>(wifi_config.sta.ssid),
+            CONFIG_EXAMPLE_WIFI_AUTO_CONNECT_SSID,
+            sizeof(wifi_config.sta.ssid));
+    strlcpy(reinterpret_cast<char *>(wifi_config.sta.password),
+            CONFIG_EXAMPLE_WIFI_AUTO_CONNECT_PASSWORD,
+            sizeof(wifi_config.sta.password));
+
+    ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_STA), TAG, "set Wi-Fi mode failed");
+    ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_STA, &wifi_config), TAG, "set Wi-Fi config failed");
+    ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "start Wi-Fi failed");
+    ESP_LOGI(TAG, "Headless Wi-Fi autoconnect started");
+    return ESP_OK;
+}
+#endif
 
 #if CONFIG_EXAMPLE_CAMERA_I2C_DETECT
 static constexpr i2c_port_num_t CAMERA_I2C_PORT = I2C_NUM_0;
@@ -169,6 +285,77 @@ static bool s_camera_preview_ppa_warned = false;
 static ppa_client_handle_t s_camera_preview_ppa = NULL;
 static uint16_t s_camera_preview_src_x[CAMERA_PREVIEW_DRAW_HEIGHT] = {};
 static size_t s_camera_preview_src_row_offset[CAMERA_PREVIEW_DRAW_WIDTH] = {};
+
+static void submit_headless_pedestrian_detection(uint16_t *frame,
+                                                 uint32_t width,
+                                                 uint32_t height,
+                                                 uint32_t frame_count)
+{
+    if (frame == NULL) {
+        return;
+    }
+
+    // Run inference on a reduced cadence so the camera stream and speech task keep breathing.
+    if ((frame_count % 5) != 0) {
+        return;
+    }
+
+    std::list<dl::detect::result_t> results =
+        app_pedestrian_detect(frame, static_cast<int>(width), static_cast<int>(height));
+    if (results.empty()) {
+        return;
+    }
+
+    int left = 0;
+    int center = 0;
+    int right = 0;
+    int nearest_area = 0;
+    uint16_t valid_count = 0;
+
+    for (const auto &res : results) {
+        const auto &box = res.box;
+        if (box.size() < 4 || std::all_of(box.begin(), box.end(), [](int v) { return v == 0; })) {
+            continue;
+        }
+
+        const int x1 = box[0];
+        const int y1 = box[1];
+        const int x2 = box[2];
+        const int y2 = box[3];
+        const int cx = (x1 + x2) / 2;
+        const int area = (x2 - x1) * (y2 - y1);
+        if (area > nearest_area) {
+            nearest_area = area;
+        }
+
+        if (cx < static_cast<int>(width / 3)) {
+            left++;
+        } else if (cx > static_cast<int>((width * 2) / 3)) {
+            right++;
+        } else {
+            center++;
+        }
+        valid_count++;
+    }
+
+    if (valid_count == 0) {
+        return;
+    }
+
+    speech_vision_observation_t vision = {
+        .object = SPEECH_OBJECT_PEDESTRIAN,
+        .count = valid_count,
+        .left_count = static_cast<uint16_t>(left),
+        .center_count = static_cast<uint16_t>(center),
+        .right_count = static_cast<uint16_t>(right),
+        .nearest_area = static_cast<uint32_t>(nearest_area),
+        .frame_width = static_cast<uint16_t>(width),
+        .frame_height = static_cast<uint16_t>(height),
+    };
+    speech_semantics_submit_vision(&vision);
+    ESP_LOGI(TAG, "Headless vision: pedestrians=%u left=%d center=%d right=%d",
+             valid_count, left, center, right);
+}
 
 static void fourcc_to_string(uint32_t fourcc, char out[5])
 {
@@ -817,6 +1004,24 @@ static esp_err_t capture_camera_stream_preview(void)
                      frame_count, buf.index, buf.bytesused, buf.sequence);
         }
         uint32_t copy_ms = 0;
+        if (CAMERA_STREAM_PIXFMT == V4L2_PIX_FMT_RGB565 &&
+            buf.bytesused >= camera_stream_expected_bytes()) {
+            uint16_t *rgb565_frame = reinterpret_cast<uint16_t *>(buffers[buf.index]);
+            esp_err_t vision_frame_ret = cloud_vision_update_frame_rgb565(rgb565_frame,
+                                                                          CAMERA_STREAM_WIDTH,
+                                                                          CAMERA_STREAM_HEIGHT,
+                                                                          buf.bytesused);
+            if (vision_frame_ret != ESP_OK && vision_frame_ret != ESP_ERR_NOT_SUPPORTED &&
+                vision_frame_ret != ESP_ERR_INVALID_STATE) {
+                ESP_LOGW(TAG, "Headless cloud vision frame update failed: %s",
+                         esp_err_to_name(vision_frame_ret));
+            }
+            submit_headless_pedestrian_detection(rgb565_frame,
+                                                 CAMERA_STREAM_WIDTH,
+                                                 CAMERA_STREAM_HEIGHT,
+                                                 frame_count);
+        }
+
         bool preview_copied = copy_camera_frame_to_preview_buffer(buffers[buf.index],
                                                                   buf.bytesused,
                                                                   frame_count,
@@ -974,6 +1179,33 @@ extern "C" void app_main(void)
     if (speech_ret == ESP_OK) {
         speech_semantics_init();
     }
+    esp_err_t voice_assistant_ret = voice_assistant_init();
+    if (voice_assistant_ret != ESP_OK) {
+        ESP_LOGW(TAG, "Voice assistant init failed: %s", esp_err_to_name(voice_assistant_ret));
+    }
+    esp_err_t cloud_llm_ret = cloud_llm_init();
+    if (cloud_llm_ret != ESP_OK) {
+        ESP_LOGW(TAG, "Cloud LLM init failed: %s", esp_err_to_name(cloud_llm_ret));
+    }
+    esp_err_t cloud_audio_ret = cloud_audio_init();
+    if (cloud_audio_ret != ESP_OK) {
+        ESP_LOGW(TAG, "Cloud audio init failed: %s", esp_err_to_name(cloud_audio_ret));
+    }
+    esp_err_t cloud_vision_ret = cloud_vision_init();
+    if (cloud_vision_ret != ESP_OK) {
+        ESP_LOGW(TAG, "Cloud vision init failed: %s", esp_err_to_name(cloud_vision_ret));
+    }
+    esp_err_t navigation_bridge_ret = navigation_bridge_init();
+    if (navigation_bridge_ret != ESP_OK) {
+        ESP_LOGW(TAG, "Navigation bridge init failed: %s", esp_err_to_name(navigation_bridge_ret));
+    }
+
+#if CONFIG_EXAMPLE_HEADLESS_MODE && CONFIG_EXAMPLE_WIFI_AUTO_CONNECT
+    esp_err_t headless_wifi_ret = start_headless_wifi();
+    if (headless_wifi_ret != ESP_OK) {
+        ESP_LOGW(TAG, "Headless Wi-Fi autoconnect did not start: %s", esp_err_to_name(headless_wifi_ret));
+    }
+#endif
 
 #if CONFIG_SPEECH_PLAYER_ENABLE_BOOT_TEST
     if (speech_ret == ESP_OK) {
@@ -984,7 +1216,9 @@ extern "C" void app_main(void)
     }
 #endif
 
-#if CONFIG_EXAMPLE_CAMERA_STREAM_TEST
+#if CONFIG_EXAMPLE_HEADLESS_MODE
+    ESP_LOGI(TAG, "Headless mode: skipping LCD, touch, LVGL, and Brookesia UI init");
+#elif CONFIG_EXAMPLE_CAMERA_STREAM_TEST
     ESP_LOGI(TAG, "Camera preview mode: initializing display before CSI");
     esp_err_t preview_display_ret = init_camera_preview_display();
     if (preview_display_ret != ESP_OK) {
@@ -1040,7 +1274,8 @@ extern "C" void app_main(void)
 #if CONFIG_EXAMPLE_ENABLE_CAMERA_APP
     Camera *camera = new Camera(1280, 960);
     assert(camera != nullptr && "Failed to create camera");
-    assert((phone->installApp(camera) >= 0) && "Failed to begin camera");
+    const int camera_app_id = phone->installApp(camera);
+    assert((camera_app_id >= 0) && "Failed to begin camera");
 #endif
 
     Calculator *calculator = new Calculator();
@@ -1051,6 +1286,16 @@ extern "C" void app_main(void)
     AppSettings *app_settings = new AppSettings();
     assert(app_settings != nullptr && "Failed to create app_settings");
     assert((phone->installApp(app_settings) >= 0) && "Failed to begin app_settings");
+#endif
+
+#if CONFIG_EXAMPLE_BOOT_START_CAMERA_APP
+    ESP_Brookesia_CoreAppEventData_t camera_start_event = {
+        .id = camera_app_id,
+        .type = ESP_BROOKESIA_CORE_APP_EVENT_TYPE_START,
+    };
+    if (!phone->sendAppEvent(&camera_start_event)) {
+        ESP_LOGW(TAG, "failed to queue Camera app autostart event");
+    }
 #endif
 
     /* Release the lock */

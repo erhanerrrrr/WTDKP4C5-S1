@@ -1,14 +1,25 @@
 menu "Video Configuration"
 
+    config EXAMPLE_HEADLESS_MODE
+        bool "Run without LCD display"
+        default y
+        help
+            Skip MIPI DSI LCD, touch, LVGL, and Brookesia UI initialization.
+            Enable this when the physical screen is not connected. Audio,
+            Wi-Fi autoconnect, cloud LLM, cloud audio, camera stream test, and
+            other background services can still run.
+
     config EXAMPLE_DISPLAY_TEST_ONLY
         bool "Run display-only test screen"
         default y
+        depends on !EXAMPLE_HEADLESS_MODE
         help
             Show a simple LVGL test screen without requiring touch, Wi-Fi, or camera.
 
     config EXAMPLE_ENABLE_TOUCH
         bool "Enable LCD touch input"
         default n
+        depends on !EXAMPLE_HEADLESS_MODE
         help
             Keep this disabled while bringing up third-party panels. The app can still
             scan the I2C bus to identify the touch controller address.
@@ -16,14 +27,42 @@ menu "Video Configuration"
     config EXAMPLE_ENABLE_SETTINGS_APP
         bool "Enable Settings app"
         default n
+        depends on !EXAMPLE_HEADLESS_MODE
         help
             Enable this only after ESP-Hosted Wi-Fi remote is configured and stable.
 
     config EXAMPLE_ENABLE_CAMERA_APP
         bool "Enable Camera app"
         default n
+        depends on !EXAMPLE_HEADLESS_MODE
         help
             Enable this only after a supported MIPI CSI camera sensor is configured.
+
+    config EXAMPLE_BOOT_START_CAMERA_APP
+        bool "Start Camera app automatically after boot"
+        default y
+        depends on EXAMPLE_ENABLE_CAMERA_APP && !EXAMPLE_DISPLAY_TEST_ONLY
+        help
+            Launch the Camera app through the Brookesia app event path after the
+            phone shell is initialized.
+
+    choice EXAMPLE_CAMERA_BOOT_DETECT_MODE
+        prompt "Camera detection mode after app start"
+        default EXAMPLE_CAMERA_BOOT_DETECT_PEDESTRIAN
+        depends on EXAMPLE_ENABLE_CAMERA_APP
+        help
+            Select the AI detection mode that should be enabled when the Camera
+            app starts.
+
+        config EXAMPLE_CAMERA_BOOT_DETECT_NORMAL
+            bool "Normal preview"
+
+        config EXAMPLE_CAMERA_BOOT_DETECT_PEDESTRIAN
+            bool "Pedestrian detection"
+
+        config EXAMPLE_CAMERA_BOOT_DETECT_FACE
+            bool "Face detection"
+    endchoice
 
     config EXAMPLE_CAMERA_I2C_DETECT
         bool "Probe IMX219 camera over I2C"
@@ -97,6 +136,33 @@ menu "Video Configuration"
     config EXAMPLE_ENABLE_PRINT_FPS_RATE_VALUE
         bool "enable print fps rate value"
         default y
+
+    menu "Wi-Fi Autoconnect"
+
+        config EXAMPLE_WIFI_AUTO_CONNECT
+            bool "Connect Wi-Fi automatically after boot"
+            default y
+            help
+                Use the SSID and password configured below to connect at boot.
+                Keep the default empty strings in version control and set real
+                credentials only in local sdkconfig or menuconfig.
+
+        config EXAMPLE_WIFI_AUTO_CONNECT_SSID
+            string "Auto-connect Wi-Fi SSID"
+            default ""
+            depends on EXAMPLE_WIFI_AUTO_CONNECT
+
+        config EXAMPLE_WIFI_AUTO_CONNECT_PASSWORD
+            string "Auto-connect Wi-Fi password"
+            default ""
+            depends on EXAMPLE_WIFI_AUTO_CONNECT
+
+        config EXAMPLE_WIFI_AUTO_RECONNECT
+            bool "Reconnect configured Wi-Fi after disconnection"
+            default y
+            depends on EXAMPLE_WIFI_AUTO_CONNECT
+
+    endmenu
 
     config EXAMPLE_ENABLE_CAM_SENSOR_PIC_VFLIP
         bool "Enable Camera Sensor Picture Vertical Flip"
