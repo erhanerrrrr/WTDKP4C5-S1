@@ -29,6 +29,8 @@
 
 static const char *TAG = "cloud_vision";
 static const EventBits_t CLOUD_VISION_GOT_IP_BIT = BIT0;
+#define CLOUD_VISION_SNAPSHOT_WAIT_MS 3000
+#define CLOUD_VISION_SNAPSHOT_WAIT_STEP_MS 100
 
 typedef struct {
     char *data;
@@ -52,6 +54,7 @@ static uint32_t s_snapshot_width;
 static uint32_t s_snapshot_height;
 static bool s_have_snapshot;
 static int64_t s_last_snapshot_us;
+static int64_t s_last_snapshot_error_log_us;
 static volatile bool s_vision_request_active;
 static bool s_proactive_scan_started;
 
@@ -225,6 +228,21 @@ static esp_err_t copy_snapshot(uint16_t **pixels_out, uint32_t *width_out, uint3
     return ESP_OK;
 }
 
+static esp_err_t copy_snapshot_wait(uint16_t **pixels_out, uint32_t *width_out, uint32_t *height_out)
+{
+    const int64_t deadline_us =
+        esp_timer_get_time() + (int64_t)CLOUD_VISION_SNAPSHOT_WAIT_MS * 1000;
+    esp_err_t last_err = ESP_ERR_INVALID_STATE;
+    do {
+        last_err = copy_snapshot(pixels_out, width_out, height_out);
+        if (last_err == ESP_OK || last_err == ESP_ERR_NO_MEM || last_err == ESP_ERR_TIMEOUT) {
+            return last_err;
+        }
+        vTaskDelay(pdMS_TO_TICKS(CLOUD_VISION_SNAPSHOT_WAIT_STEP_MS));
+    } while (esp_timer_get_time() < deadline_us);
+    return last_err;
+}
+
 static esp_err_t encode_rgb565_to_jpeg(const uint16_t *pixels, uint32_t width, uint32_t height,
                                        uint8_t **jpeg_out, size_t *jpeg_len_out)
 {
@@ -289,7 +307,7 @@ static esp_err_t perform_vision_request(const char *question, char **answer_out)
     uint16_t *snapshot = NULL;
     uint32_t width = 0;
     uint32_t height = 0;
-    ESP_RETURN_ON_ERROR(copy_snapshot(&snapshot, &width, &height), TAG, "no camera snapshot is ready");
+    ESP_RETURN_ON_ERROR(copy_snapshot_wait(&snapshot, &width, &height), TAG, "no camera snapshot is ready");
 
     uint8_t *jpeg = NULL;
     size_t jpeg_len = 0;
@@ -306,7 +324,7 @@ static esp_err_t perform_vision_request(const char *question, char **answer_out)
     char combined_question[1152];
     navigation_bridge_build_prompt_context(nav_context, sizeof(nav_context));
     snprintf(combined_question, sizeof(combined_question),
-             "%s 用户问题：%s", nav_context, question);
+             "%s User question: %s", nav_context, question);
 
     char escaped_question[1536];
     char escaped_prompt[1024];
@@ -466,10 +484,10 @@ static void proactive_scan_task(void *arg)
         }
 
         esp_err_t ret = cloud_vision_ask_current_frame_async(
-            "主动扫街：请说当前画面中最重要的环境信息。"
-            "如果有出行风险，明确说怎么走，例如慢行、靠左、停下确认。"
-            "如果没有明显风险，也要给用户正在扫街的现场感。"
-            "控制在80到100个汉字，不要说根据图片，不要列清单。");
+            "Proactive street scan: describe the most important environment information in the current camera image. "
+            "If there is travel risk, clearly say what to do, such as slow down, keep left, or stop and confirm. "
+            "If there is no obvious risk, still give the user a sense of the scene. "
+            "Keep the answer short, in Chinese, and do not use a bullet list.");
         if (ret != ESP_OK) {
             ESP_LOGW(TAG, "queue proactive street scan failed: %s", esp_err_to_name(ret));
         }
@@ -514,7 +532,7 @@ static void voice_event_handler(const char *event, const char *detail_json, void
         return;
     }
     char *question = extract_question_from_detail(detail_json);
-    esp_err_t ret = cloud_vision_ask_current_frame_async(question ? question : "请根据画面回答用户的问题。");
+    esp_err_t ret = cloud_vision_ask_current_frame_async(question ? question : "Please briefly describe the current camera image in Chinese, focusing on obstacles, people, vehicles, signs, and safe walking direction.");
     if (ret != ESP_OK && ret != ESP_ERR_NOT_SUPPORTED && ret != ESP_ERR_INVALID_STATE) {
         ESP_LOGW(TAG, "queue vision question failed: %s", esp_err_to_name(ret));
     }
@@ -594,6 +612,17 @@ esp_err_t cloud_vision_update_frame_rgb565(const uint16_t *pixels, uint32_t widt
         }
         if (new_snapshot == NULL) {
             xSemaphoreGive(s_frame_mutex);
+            const int64_t log_now = esp_timer_get_time();
+            if (log_now - s_last_snapshot_error_log_us > 5000000) {
+                ESP_LOGW(TAG, "camera snapshot allocation failed: %" PRIu32 "x%" PRIu32
+                              " bytes=%u free_internal=%u free_spiram=%u",
+                         out_w,
+                         out_h,
+                         (unsigned)out_bytes,
+                         (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                         (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+                s_last_snapshot_error_log_us = log_now;
+            }
             return ESP_ERR_NO_MEM;
         }
         free(s_snapshot);

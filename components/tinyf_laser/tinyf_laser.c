@@ -26,9 +26,11 @@
 #define TINYF_LASER_LINE_MAX_LEN 32
 #define TINYF_LASER_DISTANCE_MIN_MM 20
 #define TINYF_LASER_DISTANCE_MAX_MM 10000
-#define TINYF_LASER_ALERT_RESET_MM 5000
-#define TINYF_LASER_ALERT_FAR_MM 3000
-#define TINYF_LASER_ALERT_NEAR_MM 1000
+#define TINYF_LASER_ALERT_IGNORE_MM 800
+#define TINYF_LASER_ALERT_RESET_MM 1200
+#define TINYF_LASER_ALERT_CLOSE_MM 300
+#define TINYF_LASER_ALERT_MEMORY_MS 20000
+#define TINYF_LASER_ALERT_EXIT_STABLE_MS 3000
 #define TINYF_LASER_ALERT_STARTUP_WARMUP_MS 15000
 
 static const char *TAG = "tinyf_laser";
@@ -40,8 +42,9 @@ static bool s_has_measurement;
 static bool s_started;
 static int64_t s_next_log_us;
 static bool s_alert_active;
-static bool s_alert_far_sent;
-static bool s_alert_near_sent;
+static int s_alert_zone;
+static int64_t s_last_alert_us;
+static int64_t s_alert_exit_candidate_us;
 static bool s_alert_warmup_logged;
 
 static bool parse_u32_field(const char *text, uint32_t *value)
@@ -108,8 +111,9 @@ static void tinyf_laser_reset_alert_state(void)
         ESP_LOGI(TAG, "Distance alert mode exited");
     }
     s_alert_active = false;
-    s_alert_far_sent = false;
-    s_alert_near_sent = false;
+    s_alert_zone = 0;
+    s_last_alert_us = 0;
+    s_alert_exit_candidate_us = 0;
 }
 
 static void tinyf_laser_update_alert_state(const tinyf_laser_measurement_t *measurement)
@@ -125,11 +129,27 @@ static void tinyf_laser_update_alert_state(const tinyf_laser_measurement_t *meas
         return;
     }
 
-    if (!measurement || !measurement->valid ||
-        measurement->distance_mm >= TINYF_LASER_ALERT_RESET_MM) {
+    if (!measurement || !measurement->valid) {
         tinyf_laser_reset_alert_state();
         return;
     }
+
+    const int64_t now_us = esp_timer_get_time();
+    if (measurement->distance_mm > TINYF_LASER_ALERT_IGNORE_MM) {
+        if (s_alert_active && measurement->distance_mm <= TINYF_LASER_ALERT_RESET_MM) {
+            return;
+        }
+        if (s_alert_active && s_alert_exit_candidate_us == 0) {
+            s_alert_exit_candidate_us = now_us;
+            return;
+        }
+        const int64_t exit_stable_us = (int64_t)TINYF_LASER_ALERT_EXIT_STABLE_MS * 1000;
+        if (!s_alert_active || now_us - s_alert_exit_candidate_us >= exit_stable_us) {
+            tinyf_laser_reset_alert_state();
+        }
+        return;
+    }
+    s_alert_exit_candidate_us = 0;
 
     if (!s_alert_active) {
         s_alert_active = true;
@@ -137,20 +157,14 @@ static void tinyf_laser_update_alert_state(const tinyf_laser_measurement_t *meas
                  measurement->distance_mm);
     }
 
-    if (!s_alert_near_sent && measurement->distance_mm <= TINYF_LASER_ALERT_NEAR_MM) {
-        ESP_LOGI(TAG, "Distance alert threshold crossed: 1 m, raw=%" PRIu32 " mm",
-                 measurement->distance_mm);
-        speech_semantics_submit_front_distance_mm(TINYF_LASER_ALERT_NEAR_MM);
-        s_alert_near_sent = true;
-        s_alert_far_sent = true;
-        return;
-    }
-
-    if (!s_alert_far_sent && measurement->distance_mm <= TINYF_LASER_ALERT_FAR_MM) {
-        ESP_LOGI(TAG, "Distance alert threshold crossed: 3 m, raw=%" PRIu32 " mm",
-                 measurement->distance_mm);
-        speech_semantics_submit_front_distance_mm(TINYF_LASER_ALERT_FAR_MM);
-        s_alert_far_sent = true;
+    const int zone = measurement->distance_mm < TINYF_LASER_ALERT_CLOSE_MM ? 2 : 1;
+    const int64_t memory_us = (int64_t)TINYF_LASER_ALERT_MEMORY_MS * 1000;
+    if (zone != s_alert_zone || s_last_alert_us == 0 || now_us - s_last_alert_us >= memory_us) {
+        ESP_LOGI(TAG, "Distance alert emitted: zone=%d raw=%" PRIu32 " mm",
+                 zone, measurement->distance_mm);
+        speech_semantics_submit_front_distance_mm((uint16_t)measurement->distance_mm);
+        s_alert_zone = zone;
+        s_last_alert_us = now_us;
     }
 }
 

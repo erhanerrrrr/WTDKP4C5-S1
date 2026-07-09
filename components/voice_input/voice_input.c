@@ -28,7 +28,7 @@ static uint32_t sample_magnitude(int32_t sample)
 
 static int16_t inmp441_sample_to_pcm16(int32_t sample)
 {
-    sample >>= 14;
+    sample >>= 16;
     if (sample > INT16_MAX) {
         return INT16_MAX;
     }
@@ -145,8 +145,7 @@ esp_err_t voice_input_read(int16_t *samples, size_t sample_count, size_t *sample
         if (right_mag > right_peak) {
             right_peak = right_mag;
         }
-        int32_t selected = left_mag >= right_mag ? left : right;
-        samples[i] = inmp441_sample_to_pcm16(selected);
+        samples[i] = inmp441_sample_to_pcm16(left);
     }
     if (s_debug_reads_remaining > 0) {
         ESP_LOGI(TAG, "I2S raw read: frames=%u left_peak=%u right_peak=%u first_left=%ld first_right=%ld",

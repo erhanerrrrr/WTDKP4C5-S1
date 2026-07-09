@@ -13,9 +13,9 @@
 
 static const char *TAG = "speech_semantics";
 
-static const uint16_t DISTANCE_CRITICAL_MM = 600;
-static const uint16_t DISTANCE_WARNING_MM = 1200;
-static const uint16_t DISTANCE_CAUTION_MM = 2000;
+static const uint16_t DISTANCE_CRITICAL_MM = 300;
+static const uint16_t DISTANCE_WARNING_MM = 500;
+static const uint16_t DISTANCE_CAUTION_MM = 800;
 
 #ifndef CONFIG_SPEECH_SEMANTICS_CLOUD_NAV_MAX_CHINESE_CHARS
 #define CONFIG_SPEECH_SEMANTICS_CLOUD_NAV_MAX_CHINESE_CHARS 18
@@ -27,6 +27,7 @@ static char s_recent_context[4][192];
 static uint8_t s_recent_context_next;
 static uint8_t s_recent_context_count;
 static uint8_t s_center_pedestrian_stability_mask;
+static int64_t s_last_center_pedestrian_us;
 
 const char *speech_semantics_object_to_string(speech_object_t object)
 {
@@ -262,6 +263,7 @@ static bool filter_pedestrian_vision_for_speech(const speech_vision_observation_
         return false;
     }
 
+    s_last_center_pedestrian_us = esp_timer_get_time();
     return true;
 }
 
@@ -285,8 +287,8 @@ static void maybe_queue_cloud_scene_prompt(const speech_policy_scene_t *scene,
              "Output only one short paragraph. Do not use quotes, markdown, lists, explanations, or alternatives. "
              "Mode: navigation_alert. Aim for about %d Chinese characters. Prefer direction + object + action. "
              "For dangerous scenes, give the action first and do not ramble. "
-             "If you do not understand, reply exactly: 我没有理解您的意思，能再说一遍吗. "
-             "Never say 大模型没有返回有效内容 or similar internal error text. "
+             "If you do not understand, ask the user in Chinese to repeat the question. "
+             "Never mention model failures, empty model output, JSON, HTTP, or other internal errors. "
              "Scene: source=%s, object=%s, count=%u, direction=%s, risk=%s, advice=%s, "
              "front_distance_mm=%d, left_distance_mm=%d, right_distance_mm=%d.",
              CONFIG_SPEECH_SEMANTICS_CLOUD_NAV_MAX_CHINESE_CHARS,
@@ -324,32 +326,58 @@ static bool emit_distance_template_if_needed(const speech_policy_scene_t *scene,
         return false;
     }
 
-    if (scene->front_distance_mm == 1000) {
-        esp_err_t play_ret = speech_player_play_sample_priority_async(SPEECH_SAMPLE_OBSTACLE_ALERT);
-        if (play_ret != ESP_OK) {
-            ESP_LOGW(TAG, "queue 1m distance WAV failed: %s", esp_err_to_name(play_ret));
-        }
+    if (scene->front_distance_mm <= 0 || scene->front_distance_mm > 800) {
         return true;
     }
 
-    if (scene->front_distance_mm == 3000) {
-        const char *text = "前方三米内有障碍，请注意。";
-        char escaped[128];
-        char detail[256];
-        json_escape(text, escaped, sizeof(escaped));
-        snprintf(detail, sizeof(detail),
-                 "{\"text\":\"%s\",\"source\":\"distance_template\",\"route\":\"cloud_tts\","
-                 "\"priority\":\"%s\",\"interrupt\":%s,\"speak_style\":\"short_notice\"}",
-                 escaped,
-                 speech_policy_priority_to_string(decision->priority),
-                 decision->interrupt ? "true" : "false");
+    const bool recent_center_pedestrian =
+        s_last_center_pedestrian_us != 0 &&
+        esp_timer_get_time() - s_last_center_pedestrian_us <= 5000000;
+    char detail[256];
+    if (scene->front_distance_mm < 300) {
+        if (recent_center_pedestrian) {
+            snprintf(detail, sizeof(detail),
+                     "{\"text\":\"\\u524d\\u65b90.3\\u7c73\\u5185\\u6709\\u884c\\u4eba\\uff0c\\u8bf7\\u505c\\u4e0b\\u786e\\u8ba4\\u3002\","
+                     "\"source\":\"distance_template\",\"route\":\"cloud_tts\","
+                     "\"priority\":\"%s\",\"interrupt\":%s,\"speak_style\":\"urgent_short\"}",
+                     speech_policy_priority_to_string(decision->priority),
+                     decision->interrupt ? "true" : "false");
+        } else {
+            snprintf(detail, sizeof(detail),
+                     "{\"text\":\"\\u5f53\\u524d\\u8ddd\\u79bb\\u5df2\\u7ecf\\u5c0f\\u4e8e0.3\\u7c73\\u3002\","
+                     "\"source\":\"distance_template\",\"route\":\"cloud_tts\","
+                     "\"priority\":\"%s\",\"interrupt\":%s,\"speak_style\":\"urgent_short\"}",
+                     speech_policy_priority_to_string(decision->priority),
+                     decision->interrupt ? "true" : "false");
+        }
         speech_player_emit_event("tts_request", detail);
         return true;
     }
 
-    return false;
+    const int meters = scene->front_distance_mm / 1000;
+    const int decimeter = (scene->front_distance_mm % 1000) / 100;
+    if (recent_center_pedestrian) {
+        snprintf(detail, sizeof(detail),
+                 "{\"text\":\"\\u524d\\u65b9%d.%d\\u7c73\\u6709\\u884c\\u4eba\\uff0c\\u8bf7\\u6162\\u884c\\u3002\","
+                 "\"source\":\"distance_template\",\"route\":\"cloud_tts\","
+                 "\"priority\":\"%s\",\"interrupt\":%s,\"speak_style\":\"short_action\"}",
+                 meters,
+                 decimeter,
+                 speech_policy_priority_to_string(decision->priority),
+                 decision->interrupt ? "true" : "false");
+    } else {
+        snprintf(detail, sizeof(detail),
+                 "{\"text\":\"\\u524d\\u65b9%d.%d\\u7c73\\u6709\\u969c\\u788d\\uff0c\\u8bf7\\u6162\\u884c\\u3002\","
+                 "\"source\":\"distance_template\",\"route\":\"cloud_tts\","
+                 "\"priority\":\"%s\",\"interrupt\":%s,\"speak_style\":\"short_action\"}",
+                 meters,
+                 decimeter,
+                 speech_policy_priority_to_string(decision->priority),
+                 decision->interrupt ? "true" : "false");
+    }
+    speech_player_emit_event("tts_request", detail);
+    return true;
 }
-
 static bool emit_fused_vision_template_if_needed(const speech_policy_scene_t *scene,
                                                  const speech_policy_decision_t *decision)
 {
@@ -464,6 +492,7 @@ esp_err_t speech_semantics_init(void)
     s_recent_context_next = 0;
     s_recent_context_count = 0;
     s_center_pedestrian_stability_mask = 0;
+    s_last_center_pedestrian_us = 0;
     return speech_policy_init();
 }
 
@@ -511,6 +540,10 @@ void speech_semantics_submit_distance(const speech_distance_observation_t *dista
         return;
     }
     s_distance = *distance;
+    if (!s_distance.front_valid || s_distance.front_mm == 0 || s_distance.front_mm > 800) {
+        s_distance.front_valid = false;
+        return;
+    }
 
     speech_vision_observation_t obstacle = {
         .object = SPEECH_OBJECT_OBSTACLE,
@@ -523,7 +556,7 @@ void speech_semantics_submit_distance(const speech_distance_observation_t *dista
 void speech_semantics_submit_front_distance_mm(uint16_t front_mm)
 {
     speech_distance_observation_t distance = {
-        .front_valid = true,
+        .front_valid = front_mm > 0,
         .front_mm = front_mm,
     };
     speech_semantics_submit_distance(&distance);

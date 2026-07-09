@@ -79,7 +79,7 @@ menu "Cloud Vision"
 
     config CLOUD_VISION_PROACTIVE_SCAN_INTERVAL_MS
         int "Proactive street scan interval in milliseconds"
-        default 150000
+        default 60000
         range 10000 600000
         depends on CLOUD_VISION_ENABLE_PROACTIVE_SCAN
 

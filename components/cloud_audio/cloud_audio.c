@@ -49,7 +49,7 @@ static bool s_auto_wake_listen_task_started;
 #define CONFIG_CLOUD_AUDIO_MIC_ASR_MODEL "mimo-v2.5-asr"
 #endif
 #ifndef CONFIG_CLOUD_AUDIO_WAKE_PHRASE
-#define CONFIG_CLOUD_AUDIO_WAKE_PHRASE "我想问"
+#define CONFIG_CLOUD_AUDIO_WAKE_PHRASE "\u6211\u60f3\u95ee"
 #endif
 #ifndef CONFIG_CLOUD_AUDIO_ENABLE_AUTO_WAKE_LISTEN
 #define CONFIG_CLOUD_AUDIO_ENABLE_AUTO_WAKE_LISTEN 1
@@ -413,7 +413,18 @@ static void speech_event_handler(const char *event, const char *detail_json, voi
         return;
     }
     const cJSON *text = cJSON_GetObjectItemCaseSensitive(root, "text");
+    const cJSON *source = cJSON_GetObjectItemCaseSensitive(root, "source");
     if (cJSON_IsString(text) && text->valuestring && text->valuestring[0] != '\0') {
+        const char *source_value = cJSON_IsString(source) ? source->valuestring : "";
+        const bool is_low_priority_speech =
+            strcmp(source_value, "distance_template") == 0 ||
+            strcmp(source_value, "cloud_vision") == 0 ||
+            strcmp(source_value, "vision_distance_template") == 0;
+        if (is_low_priority_speech && (s_voice_chain_active || tts_is_busy())) {
+            ESP_LOGW(TAG, "skip %s TTS while microphone chain or another TTS is active", source_value);
+            cJSON_Delete(root);
+            return;
+        }
         const cloud_audio_tts_request_t request = {
             .text = text->valuestring,
         };
@@ -1000,9 +1011,27 @@ static mic_transcript_intent_t classify_mic_transcript(const char *text)
         "\u5462",
         "?",
         "\uff1f",
+        "\u4e3a\u6211\u4ecb\u7ecd",
+        "\u7ed9\u6211\u4ecb\u7ecd",
+        "\u5e2e\u6211\u4ecb\u7ecd",
+        "\u8bf7\u4ecb\u7ecd",
+        "\u4ecb\u7ecd\u4e0b",
         "\u4ecb\u7ecd\u4e00\u4e0b",
+        "\u4ecb\u7ecd\u4ecb\u7ecd",
+        "\u8bf4\u660e\u4e00\u4e0b",
+        "\u8bf4\u660e\u4e0b",
+        "\u8bf7\u8bf4\u660e",
+        "\u8bb2\u89e3\u4e00\u4e0b",
+        "\u8bb2\u89e3\u4e0b",
         "\u89e3\u91ca\u4e00\u4e0b",
+        "\u89e3\u91ca\u4e0b",
         "\u8bb2\u8bb2",
+        "\u8bf4\u8bf4",
+        "\u770b\u770b",
+        "\u5e2e\u6211\u770b",
+        "\u5e2e\u6211\u770b\u770b",
+        "\u5e2e\u6211\u770b\u4e00\u4e0b",
+        "\u770b\u4e00\u4e0b",
         "\u5e2e\u6211\u5224\u65ad",
     };
     for (size_t i = 0; i < sizeof(question_tokens) / sizeof(question_tokens[0]); i++) {
@@ -1011,11 +1040,6 @@ static mic_transcript_intent_t classify_mic_transcript(const char *text)
         }
     }
     return MIC_TRANSCRIPT_IGNORE;
-}
-
-static bool transcript_has_strong_wake(const char *text)
-{
-    return classify_mic_transcript(text) == MIC_TRANSCRIPT_STRONG_WAKE;
 }
 
 static char *copy_question_from_transcript(const char *text, mic_transcript_intent_t *intent_out)
@@ -1048,29 +1072,32 @@ static bool mic_question_needs_vision(const char *question)
     }
 
     static const char *const vision_tokens[] = {
-        "前面",
-        "前方",
-        "眼前",
-        "这里",
-        "这个",
-        "这是什么",
-        "有什么",
-        "有啥",
-        "看看",
-        "看一下",
-        "帮我看",
-        "画面",
-        "图像",
-        "镜头",
-        "路况",
-        "路上",
-        "障碍",
-        "行人",
-        "车",
-        "红绿灯",
-        "台阶",
-        "坑",
-        "门",
+        "\u524d\u9762",
+        "\u524d\u65b9",
+        "\u5468\u56f4",
+        "\u56db\u5468",
+        "\u753b\u9762",
+        "\u73af\u5883",
+        "\u8fd9\u662f\u4ec0\u4e48",
+        "\u90a3\u662f\u4ec0\u4e48",
+        "\u6709\u6ca1\u6709",
+        "\u6709\u4ec0\u4e48",
+        "\u770b\u5230",
+        "\u770b\u89c1",
+        "\u770b\u770b",
+        "\u770b\u4e00\u4e0b",
+        "\u5e2e\u6211\u770b",
+        "\u5e2e\u6211\u770b\u770b",
+        "\u5e2e\u6211\u770b\u4e00\u4e0b",
+        "\u4ecb\u7ecd",
+        "\u4ecb\u7ecd\u4e00\u4e0b",
+        "\u8bf4\u660e",
+        "\u8bb2\u89e3",
+        "\u969c\u788d",
+        "\u884c\u4eba",
+        "\u8f66\u8f86",
+        "\u7ea2\u7eff\u706f",
+        "\u8def\u51b5",
     };
     for (size_t i = 0; i < sizeof(vision_tokens) / sizeof(vision_tokens[0]); i++) {
         if (contains_token(question, vision_tokens[i])) {
@@ -1083,7 +1110,7 @@ static bool mic_question_needs_vision(const char *question)
 static void queue_voice_chain_tts_and_finish(const char *text)
 {
     const cloud_audio_tts_request_t request = {
-        .text = text && text[0] ? text : "我没有理解您的意思，能再说一遍吗",
+        .text = text && text[0] ? text : "\u6211\u6ca1\u6709\u7406\u89e3\u60a8\u7684\u610f\u601d\uff0c\u80fd\u518d\u8bf4\u4e00\u904d\u5417",
     };
     esp_err_t speak_ret = cloud_audio_speak_text_async(&request);
     if (speak_ret != ESP_OK) {
@@ -1099,12 +1126,12 @@ static void mic_llm_response_cb(esp_err_t err, const char *answer, void *user_ct
     (void)user_ctx;
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "microphone LLM answer failed: %s", esp_err_to_name(err));
-        queue_voice_chain_tts_and_finish("语音问题已识别，但大模型回答失败，请查看串口日志。");
+        queue_voice_chain_tts_and_finish("\u62b1\u6b49\uff0c\u6211\u73b0\u5728\u6ca1\u80fd\u751f\u6210\u56de\u7b54\uff0c\u8bf7\u518d\u95ee\u4e00\u6b21\u3002");
         return;
     }
 
     ESP_LOGI(TAG, "microphone LLM answer: %s", answer && answer[0] ? answer : "(empty)");
-    queue_voice_chain_tts_and_finish(answer && answer[0] ? answer : "我没有理解您的意思，能再说一遍吗");
+    queue_voice_chain_tts_and_finish(answer && answer[0] ? answer : "\u6211\u8fd8\u6ca1\u6709\u60f3\u597d\u600e\u4e48\u56de\u7b54\uff0c\u8bf7\u518d\u95ee\u4e00\u6b21\u3002");
 }
 
 static void mic_vision_response_cb(esp_err_t err, const char *answer, void *user_ctx)
@@ -1112,12 +1139,12 @@ static void mic_vision_response_cb(esp_err_t err, const char *answer, void *user
     (void)user_ctx;
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "microphone vision answer failed: %s", esp_err_to_name(err));
-        queue_voice_chain_tts_and_finish("没能获取当前画面回答。");
+        queue_voice_chain_tts_and_finish("\u6211\u73b0\u5728\u8fd8\u770b\u4e0d\u5230\u6e05\u6670\u753b\u9762\uff0c\u8bf7\u7a0d\u540e\u518d\u8bd5\u3002");
         return;
     }
 
     ESP_LOGI(TAG, "microphone vision answer: %s", answer && answer[0] ? answer : "(empty)");
-    queue_voice_chain_tts_and_finish(answer && answer[0] ? answer : "我没有理解您的意思，能再说一遍吗");
+    queue_voice_chain_tts_and_finish(answer && answer[0] ? answer : "\u6211\u770b\u5230\u4e86\u753b\u9762\uff0c\u4f46\u6ca1\u6709\u5f97\u5230\u6709\u6548\u56de\u7b54\u3002");
 }
 
 static void submit_mic_transcript_to_llm(const char *text, bool prompt_on_missing_wake)
@@ -1131,7 +1158,7 @@ static void submit_mic_transcript_to_llm(const char *text, bool prompt_on_missin
     if (question == NULL) {
         ESP_LOGI(TAG, "microphone transcript ignored because it is not a question");
         if (prompt_on_missing_wake) {
-            queue_voice_chain_tts_and_finish("没有听到明确问题。");
+            queue_voice_chain_tts_and_finish("\u6211\u542c\u5230\u4e86\uff0c\u4f46\u4e0d\u786e\u5b9a\u4f60\u60f3\u95ee\u4ec0\u4e48\u3002\u8bf7\u8bf4\u6211\u60f3\u95ee\uff0c\u7136\u540e\u8bf4\u95ee\u9898\u3002");
         } else {
             voice_chain_release();
         }
@@ -1144,15 +1171,15 @@ static void submit_mic_transcript_to_llm(const char *text, bool prompt_on_missin
         char vision_question[512];
         snprintf(vision_question, sizeof(vision_question),
                  "%s\n\n"
-                 "请结合当前摄像头画面回答。若涉及出行安全，先给明确行动建议，"
-                 "再简短说明看到的关键物体或障碍。",
+                 "Please answer based on the current camera image. If safety is involved, "
+                 "give a clear action first, then briefly describe key objects or obstacles.",
                  question);
         esp_err_t vision_ret =
             cloud_vision_ask_current_frame_callback_async(vision_question, mic_vision_response_cb, NULL);
         free(question);
         if (vision_ret != ESP_OK) {
             ESP_LOGW(TAG, "queue microphone vision question failed: %s", esp_err_to_name(vision_ret));
-            queue_voice_chain_tts_and_finish("当前画面问答还不可用。");
+            queue_voice_chain_tts_and_finish("\u73b0\u5728\u8fd8\u6ca1\u6709\u53ef\u7528\u7684\u76f8\u673a\u753b\u9762\uff0c\u8bf7\u7a0d\u540e\u518d\u8bd5\u3002");
         }
         return;
     }
@@ -1161,12 +1188,12 @@ static void submit_mic_transcript_to_llm(const char *text, bool prompt_on_missin
     speech_semantics_get_recent_context(context, sizeof(context));
     char prompt[1280];
     snprintf(prompt, sizeof(prompt),
-             "用户语音问题：%s\n\n"
-             "触发前后的设备观察日志：%s\n\n"
-             "请结合观察日志判断用户可能所处环境。若日志与问题无关，优先回答用户问题；"
-             "若涉及出行安全，先给明确行动建议，再简短解释。"
-             "如果没有理解用户意思，统一回复：我没有理解您的意思，能再说一遍吗。"
-             "不要回复大模型没有返回有效内容、模型没有返回有效回答等内部错误提示。",
+             "User voice question: %s\n\n"
+             "Recent device observation log: %s\n\n"
+             "Please infer the user environment from the observation log. If the log is unrelated, answer the user question first. "
+             "If travel safety is involved, give a clear action first, then briefly explain. "
+             "If you do not understand, ask the user in Chinese to repeat the question. "
+             "Never mention model failures, empty model output, JSON, HTTP, or internal errors.",
              question,
              context);
 
@@ -1179,7 +1206,7 @@ static void submit_mic_transcript_to_llm(const char *text, bool prompt_on_missin
     free(question);
     if (ret != ESP_OK) {
         ESP_LOGW(TAG, "queue microphone transcript to LLM failed: %s", esp_err_to_name(ret));
-        queue_voice_chain_tts_and_finish("语音已识别，但大模型还不能回答，请确认网络和大模型配置。");
+        queue_voice_chain_tts_and_finish("\u95ee\u9898\u5df2\u6536\u5230\uff0c\u4f46\u6682\u65f6\u65e0\u6cd5\u63d0\u4ea4\u7ed9\u5927\u6a21\u578b\uff0c\u8bf7\u518d\u8bd5\u4e00\u6b21\u3002");
     }
 }
 
@@ -1383,8 +1410,16 @@ static esp_err_t perform_auto_wake_record_upload(char **text_out)
         return err;
     }
     ESP_LOGI(TAG, "auto wake probe transcript: %s", probe_text && probe_text[0] ? probe_text : "(empty)");
-    if (!transcript_has_strong_wake(probe_text)) {
+    const mic_transcript_intent_t probe_intent = classify_mic_transcript(probe_text);
+    if (probe_intent == MIC_TRANSCRIPT_QUESTION) {
+        ESP_LOGI(TAG, "question detected without wake phrase; submitting directly");
         *text_out = probe_text;
+        free(pcm.data);
+        return ESP_OK;
+    }
+    if (probe_intent != MIC_TRANSCRIPT_STRONG_WAKE) {
+        free(probe_text);
+        *text_out = NULL;
         free(pcm.data);
         return ESP_OK;
     }
@@ -1417,9 +1452,9 @@ static void record_task(void *arg)
     if (err == ESP_OK && text != NULL && text[0] != '\0') {
         submit_mic_transcript_to_llm(text, task_arg->prompt_on_missing_wake);
     } else if (err == ESP_OK) {
-        queue_voice_chain_tts_and_finish("没有识别到有效问题。请先说我想问，然后再说你的问题。");
+        queue_voice_chain_tts_and_finish("\u6211\u6ca1\u6709\u542c\u6e05\uff0c\u8bf7\u518d\u8bf4\u4e00\u904d\u3002");
     } else {
-        queue_voice_chain_tts_and_finish("语音识别失败，请查看串口日志。");
+        queue_voice_chain_tts_and_finish("\u5f55\u97f3\u8bc6\u522b\u5931\u8d25\uff0c\u8bf7\u518d\u8bd5\u4e00\u6b21\u3002");
     }
 #elif CONFIG_CLOUD_AUDIO_FORWARD_TRANSCRIPT_TO_ASSISTANT
     if (err == ESP_OK && text != NULL && text[0] != '\0') {
@@ -1438,7 +1473,7 @@ static void record_task(void *arg)
 #if CONFIG_CLOUD_AUDIO_ENABLE_MIC_UPLOAD && CONFIG_CLOUD_AUDIO_ENABLE_AUTO_WAKE_LISTEN
 static bool try_begin_voice_chain(void)
 {
-    if (s_voice_chain_active || tts_is_busy()) {
+    if (s_voice_chain_active) {
         return false;
     }
     s_voice_chain_active = true;
@@ -1461,10 +1496,6 @@ static void auto_wake_listen_task(void *arg)
         if (CONFIG_CLOUD_AUDIO_MIC_UPLOAD_API_KEY[0] == '\0' || CONFIG_CLOUD_AUDIO_MIC_UPLOAD_URL[0] == '\0') {
             ESP_LOGW(TAG, "auto wake listening disabled until ASR URL/API key is configured");
             vTaskDelay(pdMS_TO_TICKS(10000));
-            continue;
-        }
-        if (speech_player_is_busy() || tts_is_busy()) {
-            vTaskDelay(pdMS_TO_TICKS(CONFIG_CLOUD_AUDIO_WAKE_LISTEN_INTERVAL_MS));
             continue;
         }
         if (!try_begin_voice_chain()) {
@@ -1593,8 +1624,8 @@ esp_err_t cloud_audio_record_and_upload_async(const cloud_audio_record_request_t
 {
 #if CONFIG_CLOUD_AUDIO_ENABLE_MIC_UPLOAD
     ESP_RETURN_ON_FALSE(s_initialized, ESP_ERR_INVALID_STATE, TAG, "cloud audio is not initialized");
-    if (s_voice_chain_active || tts_is_busy()) {
-        ESP_LOGW(TAG, "voice chain is busy; ignoring new microphone request");
+    if (s_voice_chain_active || speech_player_is_busy()) {
+        ESP_LOGW(TAG, "voice chain is busy or speech playback is active; ignoring new microphone request");
         return ESP_ERR_INVALID_RESPONSE;
     }
     s_voice_chain_active = true;

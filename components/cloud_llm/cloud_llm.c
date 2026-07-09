@@ -53,22 +53,50 @@ static void json_escape(const char *input, char *output, size_t output_size)
     }
 
     size_t out = 0;
-    for (size_t i = 0; input[i] != '\0' && out + 1 < output_size; i++) {
+    for (size_t i = 0; input[i] != '\0' && out + 1 < output_size;) {
         const unsigned char c = (unsigned char)input[i];
         if ((c == '"' || c == '\\') && out + 2 < output_size) {
             output[out++] = '\\';
             output[out++] = (char)c;
+            i++;
         } else if (c == '\n' && out + 2 < output_size) {
             output[out++] = '\\';
             output[out++] = 'n';
+            i++;
         } else if (c == '\r' && out + 2 < output_size) {
             output[out++] = '\\';
             output[out++] = 'r';
+            i++;
         } else if (c == '\t' && out + 2 < output_size) {
             output[out++] = '\\';
             output[out++] = 't';
-        } else if (c >= 0x20) {
+            i++;
+        } else if (c >= 0x20 && c < 0x80) {
             output[out++] = (char)c;
+            i++;
+        } else if (c >= 0xc2 && c <= 0xf4) {
+            const size_t len = c <= 0xdf ? 2 : (c <= 0xef ? 3 : 4);
+            bool valid = true;
+            for (size_t j = 1; j < len; j++) {
+                const unsigned char next = (unsigned char)input[i + j];
+                if (next == '\0' || (next & 0xc0) != 0x80) {
+                    valid = false;
+                    break;
+                }
+            }
+            if (valid && ((c == 0xe0 && (unsigned char)input[i + 1] < 0xa0) ||
+                          (c == 0xed && (unsigned char)input[i + 1] >= 0xa0) ||
+                          (c == 0xf0 && (unsigned char)input[i + 1] < 0x90) ||
+                          (c == 0xf4 && (unsigned char)input[i + 1] > 0x8f))) {
+                valid = false;
+            }
+            if (valid && out + len < output_size) {
+                memcpy(output + out, input + i, len);
+                out += len;
+            }
+            i += len;
+        } else {
+            i++;
         }
     }
     output[out] = '\0';
@@ -148,7 +176,7 @@ static esp_err_t perform_text_request(const char *prompt, char **answer_out)
     json_escape(prompt, escaped_prompt, sizeof(escaped_prompt));
 
 #if CONFIG_CLOUD_LLM_API_FORMAT_CHAT_COMPLETIONS
-    char escaped_system_prompt[1024];
+    char escaped_system_prompt[4096];
     json_escape(CONFIG_CLOUD_LLM_SYSTEM_PROMPT, escaped_system_prompt, sizeof(escaped_system_prompt));
 
     char escaped_thinking_type[32];
@@ -185,11 +213,11 @@ static esp_err_t perform_text_request(const char *prompt, char **answer_out)
              include_thinking ? escaped_thinking_type : "",
              include_thinking ? "\"}" : "");
 #else
-    char escaped_system_prompt[1024];
+    char escaped_system_prompt[4096];
     json_escape(CONFIG_CLOUD_LLM_SYSTEM_PROMPT, escaped_system_prompt, sizeof(escaped_system_prompt));
 
     const int request_len = snprintf(NULL, 0,
-                                     "{\"model\":\"%s\",\"input\":\"%s\\n\\n用户问题：%s\",\"max_output_tokens\":%d}",
+                                     "{\"model\":\"%s\",\"input\":\"%s\\n\\nUser question: %s\",\"max_output_tokens\":%d}",
                                      CONFIG_CLOUD_LLM_MODEL,
                                      escaped_system_prompt,
                                      escaped_prompt,
@@ -200,7 +228,7 @@ static esp_err_t perform_text_request(const char *prompt, char **answer_out)
     }
     ESP_RETURN_ON_FALSE(request_body != NULL, ESP_ERR_NO_MEM, TAG, "request body allocation failed");
     snprintf(request_body, request_len + 1,
-             "{\"model\":\"%s\",\"input\":\"%s\\n\\n用户问题：%s\",\"max_output_tokens\":%d}",
+             "{\"model\":\"%s\",\"input\":\"%s\\n\\nUser question: %s\",\"max_output_tokens\":%d}",
              CONFIG_CLOUD_LLM_MODEL,
              escaped_system_prompt,
              escaped_prompt,
@@ -340,7 +368,7 @@ esp_err_t cloud_llm_submit_text_async(const cloud_llm_request_t *request)
     queued->callback = request->callback;
     queued->user_ctx = request->user_ctx;
 
-    BaseType_t task_ret = xTaskCreate(request_task, "cloud_llm_req", 8192, queued, 4, NULL);
+    BaseType_t task_ret = xTaskCreate(request_task, "cloud_llm_req", 16384, queued, 4, NULL);
     if (task_ret != pdPASS) {
         free(queued);
         return ESP_ERR_NO_MEM;
