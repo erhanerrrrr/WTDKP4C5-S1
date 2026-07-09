@@ -271,7 +271,11 @@ static esp_err_t perform_text_request(const char *prompt, char **answer_out)
     esp_http_client_set_post_field(client, request_body, request_len);
 
     ESP_LOGI(TAG, "calling LLM endpoint: %s model=%s", CONFIG_CLOUD_LLM_API_BASE_URL, CONFIG_CLOUD_LLM_MODEL);
-    esp_err_t err = esp_http_client_perform(client);
+    esp_err_t err = runtime_gate_enter_cloud_http("cloud_llm");
+    if (err == ESP_OK) {
+        err = esp_http_client_perform(client);
+        runtime_gate_leave_cloud_http("cloud_llm");
+    }
     const int status = esp_http_client_get_status_code(client);
     esp_http_client_cleanup(client);
     free(request_body);

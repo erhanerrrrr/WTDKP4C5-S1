@@ -390,7 +390,11 @@ static esp_err_t perform_vision_request(const char *question, char **answer_out)
 
     ESP_LOGI(TAG, "calling vision endpoint: %s model=%s snapshot=%" PRIu32 "x%" PRIu32 " jpeg=%u bytes",
              CONFIG_CLOUD_VISION_API_BASE_URL, CONFIG_CLOUD_VISION_MODEL, width, height, (unsigned)jpeg_len);
-    err = esp_http_client_perform(client);
+    err = runtime_gate_enter_cloud_http("cloud_vision");
+    if (err == ESP_OK) {
+        err = esp_http_client_perform(client);
+        runtime_gate_leave_cloud_http("cloud_vision");
+    }
     const int status = esp_http_client_get_status_code(client);
     esp_http_client_cleanup(client);
     free(body);

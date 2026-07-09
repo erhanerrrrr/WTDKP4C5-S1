@@ -17,6 +17,7 @@
 #include "esp_netif.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
+#include "freertos/queue.h"
 #include "freertos/task.h"
 #include "mbedtls/base64.h"
 #include "sdkconfig.h"
@@ -31,10 +32,17 @@ static const EventBits_t CLOUD_AUDIO_GOT_IP_BIT = BIT0;
 static bool s_initialized;
 static bool s_ip_handler_registered;
 static EventGroupHandle_t s_event_group;
+static QueueHandle_t s_tts_queue;
+static TaskHandle_t s_tts_worker_task;
 static volatile bool s_voice_chain_active;
+static volatile bool s_microphone_capture_active;
 static volatile int s_tts_pending_count;
 static volatile int s_voice_chain_tts_pending_count;
 static bool s_auto_wake_listen_task_started;
+
+#define CLOUD_AUDIO_TTS_QUEUE_DEPTH 10
+#define CLOUD_AUDIO_TTS_TASK_STACK_SIZE 8192
+#define CLOUD_AUDIO_TTS_TASK_PRIORITY 4
 
 #ifndef CONFIG_CLOUD_AUDIO_HTTP_TIMEOUT_MS
 #define CONFIG_CLOUD_AUDIO_HTTP_TIMEOUT_MS 45000
@@ -93,15 +101,24 @@ typedef struct {
     bool prompt_on_missing_wake;
 } record_task_arg_t;
 
-static bool tts_is_busy(void)
-{
-    return s_tts_pending_count > 0;
-}
-
 static void voice_chain_release(void)
 {
     s_voice_chain_tts_pending_count = 0;
     s_voice_chain_active = false;
+}
+
+static void wait_for_speech_idle_before_capture(void)
+{
+    while (speech_player_is_busy() || s_microphone_capture_active) {
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+}
+
+static void wait_for_microphone_capture_idle(void)
+{
+    while (s_microphone_capture_active) {
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
 }
 
 static void *cloud_audio_malloc(size_t size)
@@ -262,7 +279,11 @@ static esp_err_t post_json(const char *url, const char *api_key, const char *api
         }
     }
     esp_http_client_set_post_field(client, body, strlen(body));
-    esp_err_t err = esp_http_client_perform(client);
+    esp_err_t err = runtime_gate_enter_cloud_http("cloud_audio");
+    if (err == ESP_OK) {
+        err = esp_http_client_perform(client);
+        runtime_gate_leave_cloud_http("cloud_audio");
+    }
     int status = esp_http_client_get_status_code(client);
     esp_http_client_cleanup(client);
 
@@ -413,18 +434,7 @@ static void speech_event_handler(const char *event, const char *detail_json, voi
         return;
     }
     const cJSON *text = cJSON_GetObjectItemCaseSensitive(root, "text");
-    const cJSON *source = cJSON_GetObjectItemCaseSensitive(root, "source");
     if (cJSON_IsString(text) && text->valuestring && text->valuestring[0] != '\0') {
-        const char *source_value = cJSON_IsString(source) ? source->valuestring : "";
-        const bool is_low_priority_speech =
-            strcmp(source_value, "distance_template") == 0 ||
-            strcmp(source_value, "cloud_vision") == 0 ||
-            strcmp(source_value, "vision_distance_template") == 0;
-        if (is_low_priority_speech && (s_voice_chain_active || tts_is_busy())) {
-            ESP_LOGW(TAG, "skip %s TTS while microphone chain or another TTS is active", source_value);
-            cJSON_Delete(root);
-            return;
-        }
         const cloud_audio_tts_request_t request = {
             .text = text->valuestring,
         };
@@ -744,23 +754,8 @@ static esp_err_t perform_tts_request(const char *text, uint8_t **wav_out, size_t
     return err;
 }
 
-static void tts_task(void *arg)
+static void finish_tts_queue_item(void)
 {
-    tts_task_arg_t *task_arg = (tts_task_arg_t *)arg;
-    if (s_event_group != NULL) {
-        xEventGroupWaitBits(s_event_group, CLOUD_AUDIO_GOT_IP_BIT, pdFALSE, pdTRUE, portMAX_DELAY);
-    }
-
-    uint8_t *wav = NULL;
-    size_t wav_len = 0;
-    ESP_LOGI(TAG, "TTS playback task started");
-    esp_err_t err = perform_tts_request(task_arg->text, &wav, &wav_len);
-    if (err == ESP_OK) {
-        err = speech_player_play_wav_data(wav, wav_len);
-    }
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "cloud TTS playback failed: %s", esp_err_to_name(err));
-    }
     if (s_voice_chain_tts_pending_count > 0) {
         s_voice_chain_tts_pending_count--;
     }
@@ -770,9 +765,36 @@ static void tts_task(void *arg)
     if (s_tts_pending_count > 0) {
         s_tts_pending_count--;
     }
-    free(wav);
-    free(task_arg);
-    vTaskDelete(NULL);
+}
+
+static void tts_worker_task(void *arg)
+{
+    (void)arg;
+    if (s_event_group != NULL) {
+        xEventGroupWaitBits(s_event_group, CLOUD_AUDIO_GOT_IP_BIT, pdFALSE, pdTRUE, portMAX_DELAY);
+    }
+
+    ESP_LOGI(TAG, "TTS queue worker started");
+    tts_task_arg_t item;
+    while (true) {
+        if (xQueueReceive(s_tts_queue, &item, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+
+        uint8_t *wav = NULL;
+        size_t wav_len = 0;
+        ESP_LOGI(TAG, "TTS queue item started: pending=%d", s_tts_pending_count);
+        esp_err_t err = perform_tts_request(item.text, &wav, &wav_len);
+        if (err == ESP_OK) {
+            wait_for_microphone_capture_idle();
+            err = speech_player_play_wav_data(wav, wav_len);
+        }
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "cloud TTS playback failed: %s", esp_err_to_name(err));
+        }
+        free(wav);
+        finish_tts_queue_item();
+    }
 }
 
 static void write_le16(uint8_t *p, uint16_t v)
@@ -1374,9 +1396,12 @@ static esp_err_t perform_record_upload(uint32_t duration_ms, char **text_out)
     runtime_gate_wait_yolo_warmup_done();
 
     pcm_buffer_t pcm = {0};
+    wait_for_speech_idle_before_capture();
     ESP_RETURN_ON_ERROR(voice_input_start(), TAG, "start microphone failed");
+    s_microphone_capture_active = true;
     esp_err_t err = record_pcm_fixed(duration_ms, &pcm);
     voice_input_stop();
+    s_microphone_capture_active = false;
     if (err != ESP_OK) {
         free(pcm.data);
         return err;
@@ -1396,9 +1421,12 @@ static esp_err_t perform_auto_wake_record_upload(char **text_out)
 
     pcm_buffer_t pcm = {0};
     char *probe_text = NULL;
+    wait_for_speech_idle_before_capture();
     ESP_RETURN_ON_ERROR(voice_input_start(), TAG, "start microphone failed");
+    s_microphone_capture_active = true;
     esp_err_t err = record_pcm_fixed(CONFIG_CLOUD_AUDIO_WAKE_LISTEN_RECORD_MS, &pcm);
     voice_input_stop();
+    s_microphone_capture_active = false;
     if (err != ESP_OK) {
         free(pcm.data);
         return err;
@@ -1427,9 +1455,12 @@ static esp_err_t perform_auto_wake_record_upload(char **text_out)
 
     ESP_LOGI(TAG, "wake phrase detected; continuing recording until %d ms silence",
              CONFIG_CLOUD_AUDIO_WAKE_LISTEN_SILENCE_MS);
+    wait_for_speech_idle_before_capture();
     ESP_RETURN_ON_ERROR(voice_input_start(), TAG, "restart microphone for wake continuation failed");
+    s_microphone_capture_active = true;
     err = record_pcm_until_silence(&pcm);
     voice_input_stop();
+    s_microphone_capture_active = false;
     if (err != ESP_OK) {
         free(pcm.data);
         return err;
@@ -1563,6 +1594,19 @@ esp_err_t cloud_audio_init(void)
         s_event_group = xEventGroupCreate();
         ESP_RETURN_ON_FALSE(s_event_group != NULL, ESP_ERR_NO_MEM, TAG, "event group allocation failed");
     }
+    if (s_tts_queue == NULL) {
+        s_tts_queue = xQueueCreate(CLOUD_AUDIO_TTS_QUEUE_DEPTH, sizeof(tts_task_arg_t));
+        ESP_RETURN_ON_FALSE(s_tts_queue != NULL, ESP_ERR_NO_MEM, TAG, "TTS queue allocation failed");
+    }
+    if (s_tts_worker_task == NULL) {
+        BaseType_t task_ret = xTaskCreate(tts_worker_task,
+                                          "cloud_tts_q",
+                                          CLOUD_AUDIO_TTS_TASK_STACK_SIZE,
+                                          NULL,
+                                          CLOUD_AUDIO_TTS_TASK_PRIORITY,
+                                          &s_tts_worker_task);
+        ESP_RETURN_ON_FALSE(task_ret == pdPASS, ESP_ERR_NO_MEM, TAG, "create TTS queue worker failed");
+    }
     esp_err_t register_ret = cloud_audio_register_ip_handler();
     if (register_ret != ESP_OK && register_ret != ESP_ERR_INVALID_STATE) {
         return register_ret;
@@ -1602,17 +1646,18 @@ esp_err_t cloud_audio_speak_text_async(const cloud_audio_tts_request_t *request)
 #if CONFIG_CLOUD_AUDIO_ENABLE_TTS_PLAYBACK
     ESP_RETURN_ON_FALSE(s_initialized, ESP_ERR_INVALID_STATE, TAG, "cloud audio is not initialized");
     ESP_RETURN_ON_FALSE(request && request->text && request->text[0] != '\0', ESP_ERR_INVALID_ARG, TAG, "empty TTS request");
-    tts_task_arg_t *task_arg = (tts_task_arg_t *)calloc(1, sizeof(tts_task_arg_t));
-    ESP_RETURN_ON_FALSE(task_arg != NULL, ESP_ERR_NO_MEM, TAG, "TTS task allocation failed");
-    strlcpy(task_arg->text, request->text, sizeof(task_arg->text));
+    ESP_RETURN_ON_FALSE(s_tts_queue != NULL, ESP_ERR_INVALID_STATE, TAG, "TTS queue is not ready");
+    tts_task_arg_t item = {0};
+    strlcpy(item.text, request->text, sizeof(item.text));
     s_tts_pending_count++;
-    if (xTaskCreate(tts_task, "cloud_tts", 8192, task_arg, 4, NULL) != pdPASS) {
+    if (xQueueSend(s_tts_queue, &item, 0) != pdTRUE) {
         if (s_tts_pending_count > 0) {
             s_tts_pending_count--;
         }
-        free(task_arg);
+        ESP_LOGW(TAG, "TTS queue full, dropping newest request");
         return ESP_ERR_NO_MEM;
     }
+    ESP_LOGI(TAG, "queued cloud TTS: pending=%d", s_tts_pending_count);
     return ESP_OK;
 #else
     (void)request;

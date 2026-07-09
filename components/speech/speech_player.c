@@ -12,6 +12,7 @@
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "sdkconfig.h"
 
@@ -39,6 +40,7 @@ static bool s_initialized;
 static speech_player_event_handler_t s_event_handler;
 static void *s_event_handler_ctx;
 static QueueHandle_t s_sample_queue;
+static SemaphoreHandle_t s_play_mutex;
 static TaskHandle_t s_player_task;
 static volatile bool s_playing;
 
@@ -235,6 +237,11 @@ esp_err_t speech_player_init(void)
         ESP_RETURN_ON_FALSE(s_sample_queue != NULL, ESP_ERR_NO_MEM, TAG, "create sample queue failed");
     }
 
+    if (s_play_mutex == NULL) {
+        s_play_mutex = xSemaphoreCreateMutex();
+        ESP_RETURN_ON_FALSE(s_play_mutex != NULL, ESP_ERR_NO_MEM, TAG, "create play mutex failed");
+    }
+
     if (s_player_task == NULL) {
         BaseType_t task_ret = xTaskCreate(speech_player_task,
                                           "speech_player",
@@ -291,7 +298,6 @@ esp_err_t speech_player_play_sample_priority_async(speech_sample_t sample)
     ESP_RETURN_ON_FALSE(s_initialized, ESP_ERR_INVALID_STATE, TAG, "speech player is not initialized");
     ESP_RETURN_ON_FALSE(s_sample_queue != NULL, ESP_ERR_INVALID_STATE, TAG, "speech queue is not ready");
 
-    xQueueReset(s_sample_queue);
     if (xQueueSendToFront(s_sample_queue, &sample, 0) != pdTRUE) {
         ESP_LOGW(TAG, "priority speech sample queue failed, dropping sample=%d", (int)sample);
         return ESP_ERR_NO_MEM;
@@ -308,18 +314,23 @@ esp_err_t speech_player_play_wav_data(const uint8_t *wav_data, size_t wav_size)
 {
     ESP_RETURN_ON_FALSE(s_initialized, ESP_ERR_INVALID_STATE, TAG, "speech player is not initialized");
     ESP_RETURN_ON_FALSE(wav_data != NULL && wav_size > 0, ESP_ERR_INVALID_ARG, TAG, "invalid WAV data");
+    ESP_RETURN_ON_FALSE(s_play_mutex != NULL, ESP_ERR_INVALID_STATE, TAG, "play mutex is not ready");
 
+    ESP_RETURN_ON_FALSE(xSemaphoreTake(s_play_mutex, portMAX_DELAY) == pdTRUE,
+                        ESP_ERR_TIMEOUT,
+                        TAG,
+                        "take play mutex failed");
     s_playing = true;
     wav_view_t wav;
     esp_err_t err = wav_parse(wav_data, wav_size, &wav);
     if (err != ESP_OK) {
-        s_playing = false;
-        ESP_RETURN_ON_ERROR(err, TAG, "parse WAV failed");
+        ESP_LOGE(TAG, "parse WAV failed: %s", esp_err_to_name(err));
+        goto done;
     }
     err = i2s_reconfigure_for_wav(&wav);
     if (err != ESP_OK) {
-        s_playing = false;
-        ESP_RETURN_ON_ERROR(err, TAG, "configure I2S failed");
+        ESP_LOGE(TAG, "configure I2S failed: %s", esp_err_to_name(err));
+        goto done;
     }
 
     const int volume = CONFIG_SPEECH_PLAYER_VOLUME_PERCENT;
@@ -327,8 +338,10 @@ esp_err_t speech_player_play_wav_data(const uint8_t *wav_data, size_t wav_size)
                              wav.pcm_size / sizeof(int16_t),
                              wav.channels,
                              volume);
+done:
     s_playing = false;
-    ESP_RETURN_ON_ERROR(err, TAG, "write stereo PCM failed");
+    xSemaphoreGive(s_play_mutex);
+    ESP_RETURN_ON_ERROR(err, TAG, "play WAV failed");
 
     ESP_LOGI(TAG, "played WAV, %u PCM bytes", (unsigned)wav.pcm_size);
     return ESP_OK;

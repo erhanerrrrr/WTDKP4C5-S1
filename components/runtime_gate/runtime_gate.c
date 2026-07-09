@@ -1,13 +1,16 @@
 #include "runtime_gate.h"
 
+#include "esp_err.h"
 #include "esp_log.h"
 #include "freertos/event_groups.h"
+#include "freertos/semphr.h"
 
 static const char *TAG = "runtime_gate";
 static const EventBits_t CLOUD_ALLOWED_BIT = BIT0;
 static const EventBits_t YOLO_WARMUP_DONE_BIT = BIT1;
 
 static EventGroupHandle_t s_gate;
+static SemaphoreHandle_t s_cloud_http_mutex;
 static portMUX_TYPE s_gate_lock = portMUX_INITIALIZER_UNLOCKED;
 
 static EventGroupHandle_t ensure_gate(void)
@@ -33,6 +36,30 @@ static EventGroupHandle_t ensure_gate(void)
     }
     xEventGroupSetBits(s_gate, CLOUD_ALLOWED_BIT | YOLO_WARMUP_DONE_BIT);
     return s_gate;
+}
+
+static SemaphoreHandle_t ensure_cloud_http_mutex(void)
+{
+    if (s_cloud_http_mutex != NULL) {
+        return s_cloud_http_mutex;
+    }
+
+    SemaphoreHandle_t created = xSemaphoreCreateMutex();
+    if (created == NULL) {
+        return NULL;
+    }
+
+    portENTER_CRITICAL(&s_gate_lock);
+    if (s_cloud_http_mutex == NULL) {
+        s_cloud_http_mutex = created;
+        created = NULL;
+    }
+    portEXIT_CRITICAL(&s_gate_lock);
+
+    if (created != NULL) {
+        vSemaphoreDelete(created);
+    }
+    return s_cloud_http_mutex;
 }
 
 void runtime_gate_prepare_yolo_warmup(void)
@@ -87,4 +114,32 @@ void runtime_gate_wait_yolo_warmup_done(void)
         return;
     }
     xEventGroupWaitBits(gate, YOLO_WARMUP_DONE_BIT, pdFALSE, pdTRUE, portMAX_DELAY);
+}
+
+esp_err_t runtime_gate_enter_cloud_http(const char *owner)
+{
+    runtime_gate_wait_cloud_allowed();
+
+    SemaphoreHandle_t mutex = ensure_cloud_http_mutex();
+    if (mutex == NULL) {
+        ESP_LOGE(TAG, "cloud HTTP mutex allocation failed");
+        return ESP_ERR_NO_MEM;
+    }
+
+    if (xSemaphoreTake(mutex, portMAX_DELAY) != pdTRUE) {
+        ESP_LOGE(TAG, "take cloud HTTP mutex failed: %s", owner ? owner : "unknown");
+        return ESP_ERR_TIMEOUT;
+    }
+    ESP_LOGD(TAG, "cloud HTTP entered: %s", owner ? owner : "unknown");
+    return ESP_OK;
+}
+
+void runtime_gate_leave_cloud_http(const char *owner)
+{
+    SemaphoreHandle_t mutex = ensure_cloud_http_mutex();
+    if (mutex == NULL) {
+        return;
+    }
+    ESP_LOGD(TAG, "cloud HTTP left: %s", owner ? owner : "unknown");
+    xSemaphoreGive(mutex);
 }
