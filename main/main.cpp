@@ -18,16 +18,35 @@
 #include "driver/i2c_master.h"
 #include "driver/ledc.h"
 #include "esp_err.h"
+#include "esp_check.h"
 #include "esp_heap_caps.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_log.h"
+#include "esp_event.h"
+#include "esp_netif.h"
 #include "esp_timer.h"
+#include "esp_wifi.h"
+#include "esp_wifi_default.h"
+#include "esp_wifi_remote.h"
 #include "esp_cam_sensor_xclk.h"
 #include "nvs_flash.h"
 #include "sdkconfig.h"
 #include "bsp/esp-bsp.h"
 #include "esp_brookesia.hpp"
 #include "apps.h"
+#include "speech_player.h"
+#include "speech_semantics.h"
+#include "voice_input.h"
+#include "voice_assistant.h"
+#include "cloud_llm.h"
+#include "cloud_audio.h"
+#include "cloud_vision.h"
+#include "navigation_bridge.h"
+#include "runtime_gate.h"
+
+#if CONFIG_EXAMPLE_ENABLE_TINYF_LASER
+#include "tinyf_laser.h"
+#endif
 
 #if CONFIG_EXAMPLE_CAMERA_STREAM_TEST
 #include "esp_video_device.h"
@@ -35,9 +54,583 @@
 #include "esp_video_init.h"
 #include "driver/ppa.h"
 #include "linux/videodev2.h"
+#include "yolo_vehicle_debug.hpp"
 #endif
 
 static const char *TAG = "app_main";
+
+static void log_runtime_pressure(const char *stage)
+{
+    const size_t internal_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    const size_t internal_largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+    const size_t psram_free = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+    const size_t psram_largest = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM);
+
+    ESP_LOGI("PRESSURE",
+             "%s: SRAM free=%u KB largest=%u KB, PSRAM free=%u KB largest=%u KB",
+             stage ? stage : "unknown",
+             static_cast<unsigned>(internal_free / 1024),
+             static_cast<unsigned>(internal_largest / 1024),
+             static_cast<unsigned>(psram_free / 1024),
+             static_cast<unsigned>(psram_largest / 1024));
+}
+
+static void json_escape_for_detail(const char *input, char *output, size_t output_size)
+{
+    if (output == NULL || output_size == 0) {
+        return;
+    }
+    if (input == NULL) {
+        output[0] = '\0';
+        return;
+    }
+
+    size_t out = 0;
+    for (size_t i = 0; input[i] != '\0' && out + 1 < output_size; i++) {
+        const unsigned char c = static_cast<unsigned char>(input[i]);
+        if ((c == '"' || c == '\\') && out + 2 < output_size) {
+            output[out++] = '\\';
+            output[out++] = static_cast<char>(c);
+        } else if (c == '\n' && out + 2 < output_size) {
+            output[out++] = '\\';
+            output[out++] = 'n';
+        } else if (c == '\r' && out + 2 < output_size) {
+            output[out++] = '\\';
+            output[out++] = 'r';
+        } else if (c == '\t' && out + 2 < output_size) {
+            output[out++] = '\\';
+            output[out++] = 't';
+        } else if (c >= 0x20) {
+            output[out++] = static_cast<char>(c);
+        }
+    }
+    output[out] = '\0';
+}
+
+static void emit_mimo_tts_test_text(const char *key, const char *text)
+{
+    char escaped[512];
+    char detail[640];
+
+    json_escape_for_detail(text, escaped, sizeof(escaped));
+    snprintf(detail,
+             sizeof(detail),
+             "{\"text\":\"%s\",\"source\":\"serial_test\",\"route\":\"cloud_tts\",\"priority\":\"normal\",\"key\":\"%s\"}",
+             escaped,
+             key ? key : "test");
+    speech_player_emit_event("tts_request", detail);
+}
+
+static void llm_test_response_cb(esp_err_t err, const char *answer, void *user_ctx)
+{
+    (void)user_ctx;
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "serial test LLM failed: %s", esp_err_to_name(err));
+        emit_mimo_tts_test_text("llm_failed", "大模型测试失败，请查看串口日志。");
+        return;
+    }
+
+    emit_mimo_tts_test_text("llm_answer", answer && answer[0] ? answer : "我没有理解您的意思，能再说一遍吗");
+}
+
+static void vision_test_response_cb(esp_err_t err, const char *answer, void *user_ctx)
+{
+    (void)user_ctx;
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "serial test vision failed: %s", esp_err_to_name(err));
+        emit_mimo_tts_test_text("vision_failed", "图片识别测试失败，请查看串口日志。");
+        return;
+    }
+
+    ESP_LOGI(TAG, "serial test vision answer: %s", answer && answer[0] ? answer : "(empty)");
+    emit_mimo_tts_test_text("vision_answer", answer && answer[0] ? answer : "我没有理解您的意思，能再说一遍吗");
+}
+
+static void mic_test_response_cb(esp_err_t err, const char *text, void *user_ctx)
+{
+    (void)user_ctx;
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "serial test microphone upload failed: %s", esp_err_to_name(err));
+        emit_mimo_tts_test_text("mic_failed", "语音输入测试失败，请查看串口日志。");
+        return;
+    }
+
+    ESP_LOGI(TAG, "serial test microphone transcript: %s", text && text[0] ? text : "(empty)");
+    if (text == NULL || text[0] == '\0') {
+        emit_mimo_tts_test_text("mic_empty", "语音输入没有识别到有效文本。");
+    }
+}
+
+static void mic_level_test_task(void *arg)
+{
+    (void)arg;
+    constexpr size_t kChunkSamples = 512;
+    constexpr int kChunks = (CONFIG_VOICE_INPUT_SAMPLE_RATE * 3) / kChunkSamples;
+    int16_t samples[kChunkSamples];
+    uint32_t peak = 0;
+    uint64_t abs_sum = 0;
+    size_t total_samples = 0;
+
+    esp_err_t err = voice_input_start();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "microphone level test start failed: %s", esp_err_to_name(err));
+        emit_mimo_tts_test_text("mic_level_failed", "麦克风电平测试启动失败，请查看串口日志。");
+        vTaskDelete(NULL);
+        return;
+    }
+
+    ESP_LOGI(TAG, "microphone level test started: rate=%dHz duration=3s",
+             CONFIG_VOICE_INPUT_SAMPLE_RATE);
+    for (int i = 0; i < kChunks; i++) {
+        size_t samples_read = 0;
+        err = voice_input_read(samples, kChunkSamples, &samples_read, 1000);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "microphone level test read failed: %s", esp_err_to_name(err));
+            break;
+        }
+        for (size_t j = 0; j < samples_read; j++) {
+            int32_t v = samples[j];
+            uint32_t mag = (uint32_t)(v < 0 ? -v : v);
+            if (mag > peak) {
+                peak = mag;
+            }
+            abs_sum += mag;
+        }
+        total_samples += samples_read;
+    }
+
+    voice_input_stop();
+    uint32_t mean_abs = total_samples > 0 ? (uint32_t)(abs_sum / total_samples) : 0;
+    ESP_LOGI(TAG, "microphone level test done: samples=%u mean_abs=%u peak=%u",
+             static_cast<unsigned>(total_samples),
+             static_cast<unsigned>(mean_abs),
+             static_cast<unsigned>(peak));
+    emit_mimo_tts_test_text("mic_level_done",
+                            peak > 500 ? "麦克风检测到声音输入。" : "麦克风电平偏低，请检查接线和供电。");
+    vTaskDelete(NULL);
+}
+
+static void print_serial_test_help(void)
+{
+    ESP_LOGI(TAG,
+             "Serial test commands: test status | test tts | test mic_level | test mic | test llm | test vision | test pedestrian_left | "
+             "test pedestrian_center | test vehicle_right | test light_red | test light_green | "
+             "test turn_left | test turn_right | test obstacle");
+}
+
+static void handle_serial_test_command(char *line)
+{
+    if (line == NULL) {
+        return;
+    }
+
+    line[strcspn(line, "\r\n")] = '\0';
+    while (*line == ' ' || *line == '\t') {
+        line++;
+    }
+
+    if (strcmp(line, "test") == 0 || strcmp(line, "test help") == 0 || strcmp(line, "help") == 0) {
+        print_serial_test_help();
+        return;
+    }
+    if (strcmp(line, "test status") == 0) {
+        log_runtime_pressure("serial_status");
+        emit_mimo_tts_test_text("status", "状态测试完成，请查看串口压力日志。");
+        return;
+    }
+    if (strcmp(line, "test tts") == 0 || strcmp(line, "test hello") == 0) {
+        emit_mimo_tts_test_text("tts", "正在测试云端语音合成，当前使用小米 MiMo 茉莉音色。");
+        return;
+    }
+    if (strcmp(line, "test mic") == 0 || strcmp(line, "test voice") == 0) {
+        const cloud_audio_record_request_t request = {
+            .duration_ms = CONFIG_CLOUD_AUDIO_MIC_RECORD_MS,
+            .callback = mic_test_response_cb,
+            .user_ctx = NULL,
+        };
+        ESP_LOGI(TAG, "serial test microphone recording for %d ms", CONFIG_CLOUD_AUDIO_MIC_RECORD_MS);
+        esp_err_t ret = cloud_audio_record_and_upload_async(&request);
+        if (ret != ESP_OK) {
+            ESP_LOGW(TAG, "queue serial test microphone failed: %s", esp_err_to_name(ret));
+            if (ret != ESP_ERR_INVALID_RESPONSE) {
+                emit_mimo_tts_test_text("mic_queue_failed", "语音输入测试没有成功排队，请确认录音上传接口已经配置。");
+            }
+        }
+        return;
+    }
+    if (strcmp(line, "test mic_level") == 0 || strcmp(line, "test mic level") == 0) {
+        BaseType_t ret = xTaskCreate(mic_level_test_task, "mic_level", 4096, NULL, 4, NULL);
+        if (ret != pdPASS) {
+            ESP_LOGW(TAG, "failed to create microphone level test task");
+            emit_mimo_tts_test_text("mic_level_queue_failed", "麦克风电平测试没有成功启动。");
+        }
+        return;
+    }
+    if (strcmp(line, "test pedestrian_left") == 0) {
+        emit_mimo_tts_test_text("pedestrian_left", "左前方检测到行人，请注意避让。");
+        return;
+    }
+    if (strcmp(line, "test pedestrian_center") == 0) {
+        emit_mimo_tts_test_text("pedestrian_center", "正前方检测到行人，请减速通过。");
+        return;
+    }
+    if (strcmp(line, "test vehicle_right") == 0) {
+        emit_mimo_tts_test_text("vehicle_right", "右前方检测到车辆，请保持距离。");
+        return;
+    }
+    if (strcmp(line, "test light_red") == 0) {
+        emit_mimo_tts_test_text("light_red", "前方疑似红灯，请停下等待。");
+        return;
+    }
+    if (strcmp(line, "test light_green") == 0) {
+        emit_mimo_tts_test_text("light_green", "前方疑似绿灯，可以谨慎通行。");
+        return;
+    }
+    if (strcmp(line, "test turn_left") == 0) {
+        emit_mimo_tts_test_text("turn_left", "前方路线建议向左转。");
+        return;
+    }
+    if (strcmp(line, "test turn_right") == 0) {
+        emit_mimo_tts_test_text("turn_right", "前方路线建议向右转。");
+        return;
+    }
+    if (strcmp(line, "test obstacle") == 0) {
+        emit_mimo_tts_test_text("obstacle", "前方一米内有障碍，请减速并向安全方向避让。");
+        return;
+    }
+    if (strcmp(line, "test llm") == 0) {
+        const cloud_llm_request_t request = {
+            .prompt = "用一句自然中文回答：当前设备正在测试语音出行助手的大模型链路。",
+            .callback = llm_test_response_cb,
+            .user_ctx = NULL,
+        };
+        esp_err_t ret = cloud_llm_submit_text_async(&request);
+        if (ret != ESP_OK) {
+            ESP_LOGW(TAG, "queue serial test LLM failed: %s", esp_err_to_name(ret));
+            emit_mimo_tts_test_text("llm_queue_failed", "大模型测试没有成功排队，请确认网络已经连接。");
+        }
+        return;
+    }
+    if (strcmp(line, "test vision") == 0 || strcmp(line, "test image") == 0) {
+        esp_err_t ret = cloud_vision_ask_current_frame_callback_async(
+            "请根据当前摄像头画面，用一句中文说明前方最重要的出行信息。",
+            vision_test_response_cb,
+            NULL);
+        if (ret != ESP_OK) {
+            ESP_LOGW(TAG, "queue serial test vision failed: %s", esp_err_to_name(ret));
+            emit_mimo_tts_test_text("vision_queue_failed", "图片识别测试没有成功排队，请确认摄像头、网络和视觉接口配置。");
+        }
+        return;
+    }
+
+    ESP_LOGW(TAG, "Unknown serial command: %s", line);
+    print_serial_test_help();
+}
+
+static void serial_test_task(void *arg)
+{
+    (void)arg;
+    char line[128];
+
+    print_serial_test_help();
+    while (true) {
+        if (fgets(line, sizeof(line), stdin) != NULL) {
+            handle_serial_test_command(line);
+        } else {
+            vTaskDelay(pdMS_TO_TICKS(100));
+        }
+    }
+}
+
+#if CONFIG_EXAMPLE_HEADLESS_MODE && CONFIG_EXAMPLE_WIFI_AUTO_CONNECT
+static esp_netif_t *s_headless_sta_netif;
+static volatile bool s_headless_wifi_got_ip;
+static volatile bool s_headless_wifi_connected;
+static volatile bool s_headless_wifi_started;
+static volatile bool s_headless_wifi_connecting;
+static volatile bool s_headless_dhcp_started;
+
+static const char *wifi_reason_name(uint8_t reason)
+{
+    switch (reason) {
+    case WIFI_REASON_ASSOC_LEAVE:
+        return "ASSOC_LEAVE";
+    case WIFI_REASON_NO_AP_FOUND:
+        return "NO_AP_FOUND";
+    case WIFI_REASON_AUTH_FAIL:
+        return "AUTH_FAIL";
+    case WIFI_REASON_ASSOC_FAIL:
+        return "ASSOC_FAIL";
+    case WIFI_REASON_HANDSHAKE_TIMEOUT:
+        return "HANDSHAKE_TIMEOUT";
+    default:
+        return "UNKNOWN";
+    }
+}
+
+static void headless_wifi_watchdog_task(void *arg)
+{
+    (void)arg;
+    while (!s_headless_wifi_got_ip) {
+        vTaskDelay(pdMS_TO_TICKS(15000));
+        if (s_headless_wifi_got_ip) {
+            break;
+        }
+
+        ESP_LOGW(TAG, "Headless Wi-Fi has no IP yet; connected=%d dhcp_started=%d",
+                 s_headless_wifi_connected ? 1 : 0,
+                 s_headless_dhcp_started ? 1 : 0);
+        if (s_headless_wifi_started && !s_headless_wifi_connecting) {
+            s_headless_wifi_connecting = true;
+            esp_err_t ret = esp_wifi_connect();
+            if (ret != ESP_OK) {
+                s_headless_wifi_connecting = false;
+                ESP_LOGW(TAG, "Headless Wi-Fi reconnect failed: %s", esp_err_to_name(ret));
+            }
+        }
+    }
+    vTaskDelete(NULL);
+}
+
+static bool wait_headless_wifi_ready(uint32_t timeout_ms)
+{
+    const TickType_t step_ticks = pdMS_TO_TICKS(100);
+    const TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(timeout_ms);
+
+    if (s_headless_wifi_got_ip) {
+        return true;
+    }
+
+    ESP_LOGI(TAG, "Waiting for Wi-Fi IP before starting camera/YOLO and TinyF");
+    while (!s_headless_wifi_got_ip && xTaskGetTickCount() < deadline) {
+        vTaskDelay(step_ticks);
+    }
+
+    if (!s_headless_wifi_got_ip) {
+        ESP_LOGW(TAG, "Wi-Fi IP wait timed out after %" PRIu32 " ms; skipping camera/YOLO and TinyF for now",
+                 timeout_ms);
+        return false;
+    }
+
+    ESP_LOGI(TAG, "Wi-Fi IP is ready; starting camera/YOLO and TinyF");
+    return true;
+}
+
+[[maybe_unused]] static esp_err_t configure_headless_static_ip(void)
+{
+#if CONFIG_EXAMPLE_WIFI_STATIC_IP
+    esp_netif_ip_info_t ip_info = {};
+    esp_netif_dns_info_t dns_info = {};
+
+    ESP_RETURN_ON_ERROR(esp_netif_str_to_ip4(CONFIG_EXAMPLE_WIFI_STATIC_IP_ADDR, &ip_info.ip),
+                        TAG,
+                        "invalid static IP address");
+    ESP_RETURN_ON_ERROR(esp_netif_str_to_ip4(CONFIG_EXAMPLE_WIFI_STATIC_GATEWAY, &ip_info.gw),
+                        TAG,
+                        "invalid static gateway");
+    ESP_RETURN_ON_ERROR(esp_netif_str_to_ip4(CONFIG_EXAMPLE_WIFI_STATIC_NETMASK, &ip_info.netmask),
+                        TAG,
+                        "invalid static netmask");
+    ESP_RETURN_ON_ERROR(esp_netif_str_to_ip4(CONFIG_EXAMPLE_WIFI_STATIC_DNS, &dns_info.ip.u_addr.ip4),
+                        TAG,
+                        "invalid static DNS");
+    dns_info.ip.type = ESP_IPADDR_TYPE_V4;
+
+    esp_err_t dhcp_ret = esp_netif_dhcpc_stop(s_headless_sta_netif);
+    if (dhcp_ret != ESP_OK && dhcp_ret != ESP_ERR_ESP_NETIF_DHCP_ALREADY_STOPPED) {
+        ESP_RETURN_ON_ERROR(dhcp_ret, TAG, "stop DHCP client failed");
+    }
+    ESP_RETURN_ON_ERROR(esp_netif_set_ip_info(s_headless_sta_netif, &ip_info),
+                        TAG,
+                        "set static IP failed");
+    ESP_RETURN_ON_ERROR(esp_netif_set_dns_info(s_headless_sta_netif, ESP_NETIF_DNS_MAIN, &dns_info),
+                        TAG,
+                        "set static DNS failed");
+
+    ESP_LOGI(TAG,
+             "Headless Wi-Fi static IPv4 configured: ip=%s gateway=%s netmask=%s dns=%s",
+             CONFIG_EXAMPLE_WIFI_STATIC_IP_ADDR,
+             CONFIG_EXAMPLE_WIFI_STATIC_GATEWAY,
+             CONFIG_EXAMPLE_WIFI_STATIC_NETMASK,
+             CONFIG_EXAMPLE_WIFI_STATIC_DNS);
+#endif
+    return ESP_OK;
+}
+
+static esp_err_t post_headless_got_ip_event(const char *reason)
+{
+    if (s_headless_sta_netif == NULL || !s_headless_wifi_got_ip) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    esp_netif_ip_info_t ip_info = {};
+    ESP_RETURN_ON_ERROR(esp_netif_get_ip_info(s_headless_sta_netif, &ip_info),
+                        TAG,
+                        "get Wi-Fi IP info failed");
+    if (ip_info.ip.addr == 0) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    ip_event_got_ip_t got_ip = {};
+    got_ip.esp_netif = s_headless_sta_netif;
+    got_ip.ip_info = ip_info;
+    got_ip.ip_changed = false;
+    ESP_LOGI(TAG,
+             "Posting Wi-Fi got IP event for network clients%s%s",
+             reason ? ": " : "",
+             reason ? reason : "");
+    return esp_event_post(IP_EVENT, IP_EVENT_STA_GOT_IP, &got_ip, sizeof(got_ip), portMAX_DELAY);
+}
+
+static void headless_wifi_event_handler(void *arg, esp_event_base_t event_base,
+                                        int32_t event_id, void *event_data)
+{
+    (void)arg;
+    if (event_base == WIFI_REMOTE_EVENT && event_id == WIFI_EVENT_STA_START) {
+        if (s_headless_wifi_started) {
+            ESP_LOGI(TAG, "Duplicate Wi-Fi STA start event ignored");
+            return;
+        }
+        s_headless_wifi_started = true;
+        ESP_LOGI(TAG, "Headless Wi-Fi STA started, connecting to configured network");
+        s_headless_wifi_connecting = true;
+        esp_err_t connect_ret = esp_wifi_connect();
+        if (connect_ret != ESP_OK) {
+            s_headless_wifi_connecting = false;
+            ESP_LOGW(TAG, "Headless Wi-Fi connect failed to start: %s", esp_err_to_name(connect_ret));
+        }
+    } else if (event_base == WIFI_REMOTE_EVENT && event_id == WIFI_EVENT_STA_CONNECTED) {
+        s_headless_wifi_connected = true;
+        s_headless_wifi_connecting = false;
+        ESP_LOGI(TAG, "Headless Wi-Fi STA connected, waiting for IP");
+        wifi_ap_record_t ap_info = {};
+        if (esp_wifi_sta_get_ap_info(&ap_info) == ESP_OK) {
+            ESP_LOGI(TAG,
+                     "Headless Wi-Fi AP link: channel=%u rssi=%d authmode=%d",
+                     ap_info.primary,
+                     ap_info.rssi,
+                     ap_info.authmode);
+        }
+        if (s_headless_sta_netif != NULL) {
+#if CONFIG_EXAMPLE_WIFI_STATIC_IP
+            esp_netif_ip_info_t ip_info = {};
+            if (esp_netif_get_ip_info(s_headless_sta_netif, &ip_info) == ESP_OK &&
+                ip_info.ip.addr != 0) {
+                s_headless_wifi_got_ip = true;
+                ESP_LOGI(TAG, "Headless Wi-Fi static IP ready: " IPSTR, IP2STR(&ip_info.ip));
+                post_headless_got_ip_event("static IP connected");
+            }
+#else
+            s_headless_dhcp_started = true;
+            ESP_LOGI(TAG, "Headless Wi-Fi DHCP client is managed by default Wi-Fi handlers");
+#endif
+        }
+    } else if (event_base == WIFI_REMOTE_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
+        const wifi_event_sta_disconnected_t *disconnected =
+            (const wifi_event_sta_disconnected_t *)event_data;
+        s_headless_wifi_connected = false;
+        s_headless_wifi_connecting = false;
+        s_headless_wifi_got_ip = false;
+        s_headless_dhcp_started = false;
+        const uint8_t reason = disconnected ? disconnected->reason : 0;
+        ESP_LOGW(TAG, "Headless Wi-Fi disconnected, reason=%u (%s)",
+                 reason, disconnected ? wifi_reason_name(reason) : "NO_EVENT_DATA");
+#if CONFIG_EXAMPLE_WIFI_AUTO_RECONNECT
+        if (s_headless_wifi_started) {
+            ESP_LOGI(TAG, "Headless Wi-Fi reconnecting");
+            s_headless_wifi_connecting = true;
+            esp_err_t connect_ret = esp_wifi_connect();
+            if (connect_ret != ESP_OK) {
+                s_headless_wifi_connecting = false;
+                ESP_LOGW(TAG, "Headless Wi-Fi reconnect failed to start: %s", esp_err_to_name(connect_ret));
+            }
+        } else {
+            ESP_LOGI(TAG, "Headless Wi-Fi disconnect ignored before STA start");
+        }
+#endif
+    } else if (event_base == WIFI_REMOTE_EVENT && event_id == WIFI_EVENT_STA_STOP) {
+        s_headless_wifi_started = false;
+        s_headless_wifi_connecting = false;
+        s_headless_dhcp_started = false;
+    } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
+        ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
+        s_headless_sta_netif = event ? event->esp_netif : NULL;
+        s_headless_wifi_got_ip = true;
+        s_headless_dhcp_started = true;
+        ESP_LOGI(TAG, "Headless Wi-Fi got IP: " IPSTR, IP2STR(&event->ip_info.ip));
+    }
+}
+
+static esp_err_t start_headless_wifi(void)
+{
+    if (CONFIG_EXAMPLE_WIFI_AUTO_CONNECT_SSID[0] == '\0') {
+        ESP_LOGW(TAG, "Headless Wi-Fi autoconnect skipped: SSID is empty");
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    ESP_RETURN_ON_ERROR(esp_netif_init(), TAG, "esp_netif_init failed");
+    esp_err_t event_loop_ret = esp_event_loop_create_default();
+    if (event_loop_ret != ESP_OK && event_loop_ret != ESP_ERR_INVALID_STATE) {
+        ESP_RETURN_ON_ERROR(event_loop_ret, TAG, "create default event loop failed");
+    }
+
+    cloud_llm_notify_network_stack_ready();
+    cloud_vision_notify_network_stack_ready();
+    navigation_bridge_notify_network_stack_ready();
+
+    if (s_headless_sta_netif == NULL) {
+        s_headless_sta_netif = esp_netif_create_default_wifi_sta();
+        ESP_RETURN_ON_FALSE(s_headless_sta_netif != NULL, ESP_FAIL, TAG, "create default Wi-Fi STA netif failed");
+        ESP_RETURN_ON_ERROR(esp_netif_set_default_netif(s_headless_sta_netif),
+                            TAG, "set default Wi-Fi STA netif failed");
+    }
+
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_RETURN_ON_ERROR(esp_wifi_init(&cfg), TAG, "esp_wifi_init failed");
+    ESP_RETURN_ON_ERROR(esp_event_handler_instance_register(WIFI_REMOTE_EVENT, ESP_EVENT_ANY_ID,
+                                                            headless_wifi_event_handler,
+                                                            NULL, NULL),
+                        TAG, "register remote Wi-Fi handler failed");
+    ESP_RETURN_ON_ERROR(esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
+                                                            headless_wifi_event_handler,
+                                                            NULL, NULL),
+                        TAG, "register IP handler failed");
+
+    wifi_config_t wifi_config = {};
+    strlcpy((char *)wifi_config.sta.ssid,
+            CONFIG_EXAMPLE_WIFI_AUTO_CONNECT_SSID,
+            sizeof(wifi_config.sta.ssid));
+    strlcpy((char *)wifi_config.sta.password,
+            CONFIG_EXAMPLE_WIFI_AUTO_CONNECT_PASSWORD,
+            sizeof(wifi_config.sta.password));
+
+    ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_STA), TAG, "set remote Wi-Fi mode failed");
+    ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_STA, &wifi_config), TAG, "set remote Wi-Fi config failed");
+    ESP_RETURN_ON_ERROR(esp_wifi_set_ps(WIFI_PS_NONE), TAG, "disable remote Wi-Fi power save failed");
+    ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "start remote Wi-Fi failed");
+
+    ESP_LOGI(TAG, "Headless Wi-Fi autoconnect started");
+    xTaskCreate(headless_wifi_watchdog_task, "wifi_watchdog", 3072, NULL, 3, NULL);
+    return ESP_OK;
+}
+#endif
+
+#if CONFIG_EXAMPLE_ENABLE_TINYF_LASER
+static void delayed_tinyf_laser_start_task(void *arg)
+{
+    (void)arg;
+    const uint32_t delay_ms = 25000;
+    ESP_LOGI(TAG, "TinyF laser start delayed for cold-boot stabilization: %lu ms",
+             (unsigned long)delay_ms);
+    vTaskDelay(pdMS_TO_TICKS(delay_ms));
+
+    esp_err_t tinyf_ret = tinyf_laser_start();
+    if (tinyf_ret != ESP_OK) {
+        ESP_LOGE(TAG, "TinyF laser reader did not start: %s", esp_err_to_name(tinyf_ret));
+    }
+    vTaskDelete(NULL);
+}
+#endif
 
 #if CONFIG_EXAMPLE_CAMERA_I2C_DETECT
 static constexpr i2c_port_num_t CAMERA_I2C_PORT = I2C_NUM_0;
@@ -134,6 +727,7 @@ static constexpr int CAMERA_STREAM_BUFFER_COUNT = 4;
 static constexpr uint32_t CAMERA_STREAM_WIDTH = 640;
 static constexpr uint32_t CAMERA_STREAM_HEIGHT = 480;
 static constexpr uint32_t CAMERA_STREAM_PIXFMT = V4L2_PIX_FMT_RGB565;
+static constexpr bool CAMERA_ENABLE_YOLO_INFERENCE = true;
 static constexpr uint32_t CAMERA_PREVIEW_LCD_WIDTH = BSP_LCD_H_RES;
 static constexpr uint32_t CAMERA_PREVIEW_LCD_HEIGHT = BSP_LCD_V_RES;
 static constexpr uint32_t CAMERA_PREVIEW_DRAW_WIDTH = BSP_LCD_H_RES;
@@ -146,7 +740,8 @@ static constexpr uint32_t CAMERA_PREVIEW_X_OFFSET =
     (CAMERA_PREVIEW_LCD_WIDTH - CAMERA_PREVIEW_DRAW_WIDTH) / 2;
 static constexpr uint32_t CAMERA_PREVIEW_Y_OFFSET =
     (CAMERA_PREVIEW_LCD_HEIGHT - CAMERA_PREVIEW_DRAW_HEIGHT) / 2;
-static constexpr uint32_t CAMERA_PREVIEW_LOG_INTERVAL = 10;
+static constexpr int64_t CAMERA_PREVIEW_STATUS_INTERVAL_US = 5 * 1000 * 1000;
+static constexpr int CAMERA_PREVIEW_FRAMEBUFFER_COUNT = 3;
 static constexpr uint32_t CAMERA_PREVIEW_COPY_TILE_W = 32;
 static constexpr uint32_t CAMERA_PREVIEW_COPY_TILE_H = 16;
 static constexpr size_t CAMERA_PREVIEW_FRAMEBUFFER_BYTES =
@@ -159,8 +754,11 @@ static volatile bool s_camera_stream_started = false;
 static volatile bool s_camera_first_frame_received = false;
 static bsp_lcd_handles_t s_camera_preview_lcd = {};
 static esp_lcd_panel_handle_t s_camera_preview_panel = NULL;
-static uint16_t *s_camera_preview_framebuffer = NULL;
+static uint16_t *s_camera_preview_framebuffers[CAMERA_PREVIEW_FRAMEBUFFER_COUNT] = {};
+static int s_camera_preview_framebuffer_count = 0;
+static int s_camera_preview_next_framebuffer = 0;
 static bool s_camera_preview_ready = false;
+static int64_t s_camera_preview_next_status_us = 0;
 static bool s_camera_preview_map_ready = false;
 static bool s_camera_preview_framebuffer_dma_capable = false;
 static bool s_camera_preview_ppa_warned = false;
@@ -316,7 +914,7 @@ static esp_err_t init_camera_preview_ppa(void)
     return ESP_OK;
 }
 
-static esp_err_t init_camera_preview_display(void)
+[[maybe_unused]] static esp_err_t init_camera_preview_display(void)
 {
     if (s_camera_preview_ready) {
         return ESP_OK;
@@ -355,33 +953,44 @@ static esp_err_t init_camera_preview_display(void)
         framebuffer_alignment = CONFIG_CACHE_L1_CACHE_LINE_SIZE;
     }
 
-    s_camera_preview_framebuffer = static_cast<uint16_t *>(
-        heap_caps_aligned_alloc(framebuffer_alignment, CAMERA_PREVIEW_FRAMEBUFFER_BYTES,
-                                MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA | MALLOC_CAP_8BIT));
-    if (s_camera_preview_framebuffer != NULL) {
-        s_camera_preview_framebuffer_dma_capable = true;
-    }
-    if (s_camera_preview_framebuffer == NULL) {
-        s_camera_preview_framebuffer = static_cast<uint16_t *>(
+    s_camera_preview_framebuffer_dma_capable = true;
+    for (int i = 0; i < CAMERA_PREVIEW_FRAMEBUFFER_COUNT; i++) {
+        s_camera_preview_framebuffers[i] = static_cast<uint16_t *>(
             heap_caps_aligned_alloc(framebuffer_alignment, CAMERA_PREVIEW_FRAMEBUFFER_BYTES,
-                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    }
-    if (s_camera_preview_framebuffer == NULL) {
-        s_camera_preview_framebuffer = static_cast<uint16_t *>(
-            heap_caps_malloc(CAMERA_PREVIEW_FRAMEBUFFER_BYTES, MALLOC_CAP_8BIT));
-    }
-    if (s_camera_preview_framebuffer == NULL) {
-        ESP_LOGE(TAG, "Camera preview framebuffer allocation failed: %u bytes",
-                 static_cast<unsigned>(CAMERA_PREVIEW_FRAMEBUFFER_BYTES));
-        return ESP_ERR_NO_MEM;
+                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA | MALLOC_CAP_8BIT));
+        if (s_camera_preview_framebuffers[i] == NULL) {
+            s_camera_preview_framebuffer_dma_capable = false;
+            s_camera_preview_framebuffers[i] = static_cast<uint16_t *>(
+                heap_caps_aligned_alloc(framebuffer_alignment, CAMERA_PREVIEW_FRAMEBUFFER_BYTES,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        }
+        if (s_camera_preview_framebuffers[i] == NULL) {
+            s_camera_preview_framebuffer_dma_capable = false;
+            s_camera_preview_framebuffers[i] = static_cast<uint16_t *>(
+                heap_caps_malloc(CAMERA_PREVIEW_FRAMEBUFFER_BYTES, MALLOC_CAP_8BIT));
+        }
+        if (s_camera_preview_framebuffers[i] == NULL) {
+            if (s_camera_preview_framebuffer_count == 0) {
+                ESP_LOGE(TAG, "Camera preview framebuffer allocation failed: %u bytes",
+                         static_cast<unsigned>(CAMERA_PREVIEW_FRAMEBUFFER_BYTES));
+                return ESP_ERR_NO_MEM;
+            }
+            ESP_LOGW(TAG, "Camera preview using %d framebuffer(s); allocation stopped at %d",
+                     s_camera_preview_framebuffer_count,
+                     i);
+            break;
+        }
+
+        memset(s_camera_preview_framebuffers[i], 0, CAMERA_PREVIEW_FRAMEBUFFER_BYTES);
+        s_camera_preview_framebuffer_count++;
     }
 
-    memset(s_camera_preview_framebuffer, 0, CAMERA_PREVIEW_FRAMEBUFFER_BYTES);
+    s_camera_preview_next_framebuffer = (s_camera_preview_framebuffer_count > 1) ? 1 : 0;
     ret = esp_lcd_panel_draw_bitmap(s_camera_preview_panel,
                                     0, 0,
                                     CAMERA_PREVIEW_LCD_WIDTH,
                                     CAMERA_PREVIEW_LCD_HEIGHT,
-                                    s_camera_preview_framebuffer);
+                                    s_camera_preview_framebuffers[0]);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "LCD clear for camera preview failed: %s", esp_err_to_name(ret));
         return ret;
@@ -392,17 +1001,33 @@ static esp_err_t init_camera_preview_display(void)
     s_camera_preview_ready = true;
     ESP_LOGI(TAG, "Camera preview display ready: LCD=%" PRIu32 "x%" PRIu32
                   ", source=%" PRIu32 "x%" PRIu32 ", draw=%" PRIu32 "x%" PRIu32
-                  " offset=(%" PRIu32 ",%" PRIu32 ") rotate=90cw",
+                  " offset=(%" PRIu32 ",%" PRIu32 ") rotate=90cw buffers=%d dma=%s",
              CAMERA_PREVIEW_LCD_WIDTH, CAMERA_PREVIEW_LCD_HEIGHT,
              CAMERA_STREAM_WIDTH, CAMERA_STREAM_HEIGHT,
              CAMERA_PREVIEW_DRAW_WIDTH, CAMERA_PREVIEW_DRAW_HEIGHT,
-             CAMERA_PREVIEW_X_OFFSET, CAMERA_PREVIEW_Y_OFFSET);
+             CAMERA_PREVIEW_X_OFFSET, CAMERA_PREVIEW_Y_OFFSET,
+             s_camera_preview_framebuffer_count,
+             s_camera_preview_framebuffer_dma_capable ? "yes" : "no");
     return ESP_OK;
 }
 
-static bool copy_camera_frame_to_preview_buffer_ppa(const uint8_t *frame, uint32_t *copy_ms)
+static uint16_t *next_camera_preview_framebuffer(void)
 {
-    if (s_camera_preview_ppa == NULL) {
+    if (s_camera_preview_framebuffer_count <= 0) {
+        return NULL;
+    }
+
+    uint16_t *framebuffer = s_camera_preview_framebuffers[s_camera_preview_next_framebuffer];
+    s_camera_preview_next_framebuffer =
+        (s_camera_preview_next_framebuffer + 1) % s_camera_preview_framebuffer_count;
+    return framebuffer;
+}
+
+static bool copy_camera_frame_to_preview_buffer_ppa(const uint8_t *frame,
+                                                    uint16_t *preview_framebuffer,
+                                                    uint32_t *copy_ms)
+{
+    if (s_camera_preview_ppa == NULL || preview_framebuffer == NULL) {
         return false;
     }
 
@@ -415,7 +1040,7 @@ static bool copy_camera_frame_to_preview_buffer_ppa(const uint8_t *frame, uint32
     srm_config.in.block_offset_x = 0;
     srm_config.in.block_offset_y = 0;
     srm_config.in.srm_cm = PPA_SRM_COLOR_MODE_RGB565;
-    srm_config.out.buffer = s_camera_preview_framebuffer;
+    srm_config.out.buffer = preview_framebuffer;
     srm_config.out.buffer_size = CAMERA_PREVIEW_DRAW_BYTES;
     srm_config.out.pic_w = CAMERA_PREVIEW_DRAW_WIDTH;
     srm_config.out.pic_h = CAMERA_PREVIEW_DRAW_HEIGHT;
@@ -448,11 +1073,13 @@ static bool copy_camera_frame_to_preview_buffer_ppa(const uint8_t *frame, uint32
     return true;
 }
 
-static bool copy_camera_frame_to_preview_buffer(const uint8_t *frame, size_t bytesused,
-                                                uint32_t frame_count, uint32_t *copy_ms)
+static bool copy_camera_frame_to_preview_buffer(const uint8_t *frame,
+                                                size_t bytesused,
+                                                uint32_t *copy_ms,
+                                                uint16_t **preview_framebuffer)
 {
     if (!s_camera_preview_ready || s_camera_preview_panel == NULL ||
-        s_camera_preview_framebuffer == NULL) {
+        s_camera_preview_framebuffer_count <= 0) {
         return false;
     }
 
@@ -465,13 +1092,20 @@ static bool copy_camera_frame_to_preview_buffer(const uint8_t *frame, size_t byt
 
     prepare_camera_preview_mapping();
 
+    uint16_t *dst = next_camera_preview_framebuffer();
+    if (dst == NULL) {
+        return false;
+    }
+
     if (CAMERA_STREAM_PIXFMT == V4L2_PIX_FMT_RGB565 &&
-        copy_camera_frame_to_preview_buffer_ppa(frame, copy_ms)) {
+        copy_camera_frame_to_preview_buffer_ppa(frame, dst, copy_ms)) {
+        if (preview_framebuffer != NULL) {
+            *preview_framebuffer = dst;
+        }
         return true;
     }
 
     const int64_t copy_start_us = esp_timer_get_time();
-    uint16_t *dst = s_camera_preview_framebuffer;
 
     if (CAMERA_STREAM_PIXFMT == V4L2_PIX_FMT_RGB565) {
         const uint16_t *src = reinterpret_cast<const uint16_t *>(frame);
@@ -513,13 +1147,18 @@ static bool copy_camera_frame_to_preview_buffer(const uint8_t *frame, size_t byt
     if (copy_ms != NULL) {
         *copy_ms = static_cast<uint32_t>((esp_timer_get_time() - copy_start_us) / 1000);
     }
+    if (preview_framebuffer != NULL) {
+        *preview_framebuffer = dst;
+    }
     return true;
 }
 
-static void flush_camera_preview_to_lcd(uint32_t frame_count, uint32_t copy_ms)
+static void flush_camera_preview_to_lcd(uint32_t frame_count,
+                                        uint32_t copy_ms,
+                                        const uint16_t *preview_framebuffer)
 {
     if (!s_camera_preview_ready || s_camera_preview_panel == NULL ||
-        s_camera_preview_framebuffer == NULL) {
+        preview_framebuffer == NULL) {
         return;
     }
 
@@ -528,14 +1167,16 @@ static void flush_camera_preview_to_lcd(uint32_t frame_count, uint32_t copy_ms)
                                               CAMERA_PREVIEW_X_OFFSET, CAMERA_PREVIEW_Y_OFFSET,
                                               CAMERA_PREVIEW_X_OFFSET + CAMERA_PREVIEW_DRAW_WIDTH,
                                               CAMERA_PREVIEW_Y_OFFSET + CAMERA_PREVIEW_DRAW_HEIGHT,
-                                              s_camera_preview_framebuffer);
+                                              preview_framebuffer);
     if (ret != ESP_OK) {
         ESP_LOGW(TAG, "Draw camera preview frame failed: %s", esp_err_to_name(ret));
         return;
     }
 
-    if (frame_count <= 3 || frame_count % CAMERA_PREVIEW_LOG_INTERVAL == 0) {
-        uint32_t flush_ms = static_cast<uint32_t>((esp_timer_get_time() - flush_start_us) / 1000);
+    const int64_t now_us = esp_timer_get_time();
+    if (frame_count == 1 || now_us >= s_camera_preview_next_status_us) {
+        s_camera_preview_next_status_us = now_us + CAMERA_PREVIEW_STATUS_INTERVAL_US;
+        uint32_t flush_ms = static_cast<uint32_t>((now_us - flush_start_us) / 1000);
         ESP_LOGI(TAG, "Camera preview frame drawn: #%" PRIu32
                       " copy_ms=%" PRIu32 " flush_ms=%" PRIu32,
                  frame_count, copy_ms, flush_ms);
@@ -809,25 +1450,35 @@ static esp_err_t capture_camera_stream_preview(void)
 
         frame_count++;
         total_bytes += buf.bytesused;
-        if (frame_count <= 3 || frame_count % CAMERA_PREVIEW_LOG_INTERVAL == 0) {
-            ESP_LOGI(TAG, "Camera frame dequeued: #%" PRIu32 " index=%" PRIu32
-                          " bytes=%" PRIu32 " sequence=%" PRIu32,
-                     frame_count, buf.index, buf.bytesused, buf.sequence);
-        }
         uint32_t copy_ms = 0;
+        uint16_t *preview_framebuffer = NULL;
         bool preview_copied = copy_camera_frame_to_preview_buffer(buffers[buf.index],
                                                                   buf.bytesused,
-                                                                  frame_count,
-                                                                  &copy_ms);
+                                                                  &copy_ms,
+                                                                  &preview_framebuffer);
+        if (preview_copied) {
+            flush_camera_preview_to_lcd(frame_count, copy_ms, preview_framebuffer);
+        }
+
+        if (CAMERA_STREAM_PIXFMT == V4L2_PIX_FMT_RGB565) {
+            cloud_vision_update_frame_rgb565((const uint16_t *)buffers[buf.index],
+                                             CAMERA_STREAM_WIDTH,
+                                             CAMERA_STREAM_HEIGHT,
+                                             buf.bytesused);
+        }
+
+        if (CAMERA_ENABLE_YOLO_INFERENCE && CAMERA_STREAM_PIXFMT == V4L2_PIX_FMT_RGB565) {
+            yolo_vehicle_debug_submit_rgb565_frame(buffers[buf.index],
+                                                   buf.bytesused,
+                                                   CAMERA_STREAM_WIDTH,
+                                                   CAMERA_STREAM_HEIGHT,
+                                                   frame_count);
+        }
 
         if (ioctl(fd, VIDIOC_QBUF, &buf) != 0) {
             ESP_LOGE(TAG, "VIDIOC_QBUF returned frame failed, errno=%d", errno);
             ret = ESP_FAIL;
             goto cleanup;
-        }
-
-        if (preview_copied) {
-            flush_camera_preview_to_lcd(frame_count, copy_ms);
         }
 
         vTaskDelay(1);
@@ -907,7 +1558,17 @@ static esp_err_t start_camera_stream_test(void)
         return ret;
     }
 
-    BaseType_t task_ret = xTaskCreate(camera_capture_task, "cam_capture", 8192, NULL, 4, NULL);
+    if (CAMERA_ENABLE_YOLO_INFERENCE && CAMERA_STREAM_PIXFMT == V4L2_PIX_FMT_RGB565) {
+        ret = yolo_vehicle_debug_start_rgb565(CAMERA_STREAM_WIDTH, CAMERA_STREAM_HEIGHT);
+        if (ret != ESP_OK) {
+            ESP_LOGW(TAG, "YOLO vehicle async worker did not start: %s; camera preview will continue",
+                     esp_err_to_name(ret));
+        }
+    } else {
+        ESP_LOGI(TAG, "YOLO inference disabled for speech-chain testing");
+    }
+
+    BaseType_t task_ret = xTaskCreate(camera_capture_task, "cam_capture", 16 * 1024, NULL, 4, NULL);
     if (task_ret != pdPASS) {
         ESP_LOGE(TAG, "Failed to create camera capture task");
         return ESP_ERR_NO_MEM;
@@ -918,7 +1579,7 @@ static esp_err_t start_camera_stream_test(void)
 }
 #endif
 
-#if !CONFIG_EXAMPLE_CAMERA_STREAM_TEST && CONFIG_EXAMPLE_DISPLAY_TEST_ONLY
+#if !CONFIG_EXAMPLE_HEADLESS_MODE && !CONFIG_EXAMPLE_CAMERA_STREAM_TEST && CONFIG_EXAMPLE_DISPLAY_TEST_ONLY
 static void create_display_test_screen(void)
 {
     lv_obj_t *screen = lv_scr_act();
@@ -961,24 +1622,127 @@ static void create_display_test_screen(void)
 
 extern "C" void app_main(void)
 {
+    bool network_ready_for_sensors = true;
+    log_runtime_pressure("boot_start");
+
     esp_err_t err = nvs_flash_init();
     if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         ESP_ERROR_CHECK(nvs_flash_erase());
         err = nvs_flash_init();
     }
     ESP_ERROR_CHECK(err);
+    log_runtime_pressure("nvs_ready");
 
 #if CONFIG_EXAMPLE_CAMERA_STREAM_TEST
+    if (CAMERA_ENABLE_YOLO_INFERENCE && CAMERA_STREAM_PIXFMT == V4L2_PIX_FMT_RGB565) {
+        runtime_gate_prepare_yolo_warmup();
+        ESP_LOGI(TAG, "YOLO warmup gate armed before cloud/audio tasks");
+    }
+#endif
+
+#if CONFIG_EXAMPLE_HEADLESS_MODE && CONFIG_EXAMPLE_WIFI_AUTO_CONNECT
+    esp_err_t wifi_ret = start_headless_wifi();
+    if (wifi_ret != ESP_OK && wifi_ret != ESP_ERR_INVALID_STATE) {
+        ESP_LOGW(TAG, "Headless Wi-Fi did not start: %s", esp_err_to_name(wifi_ret));
+    }
+#endif
+    log_runtime_pressure("wifi_start_requested");
+
+    esp_err_t speech_ret = speech_player_init();
+    if (speech_ret == ESP_OK) {
+        speech_semantics_init();
+    } else {
+        ESP_LOGW(TAG, "Speech player init failed: %s", esp_err_to_name(speech_ret));
+    }
+
+    esp_err_t voice_assistant_ret = voice_assistant_init();
+    if (voice_assistant_ret != ESP_OK) {
+        ESP_LOGW(TAG, "Voice assistant init failed: %s", esp_err_to_name(voice_assistant_ret));
+    }
+
+    esp_err_t cloud_llm_ret = cloud_llm_init();
+    if (cloud_llm_ret != ESP_OK) {
+        ESP_LOGW(TAG, "Cloud LLM init failed: %s", esp_err_to_name(cloud_llm_ret));
+    }
+
+    esp_err_t cloud_audio_ret = cloud_audio_init();
+    if (cloud_audio_ret != ESP_OK) {
+        ESP_LOGW(TAG, "Cloud audio init failed: %s", esp_err_to_name(cloud_audio_ret));
+    }
+
+    esp_err_t cloud_vision_ret = cloud_vision_init();
+    if (cloud_vision_ret != ESP_OK) {
+        ESP_LOGW(TAG, "Cloud vision init failed: %s", esp_err_to_name(cloud_vision_ret));
+    }
+
+    esp_err_t navigation_bridge_ret = navigation_bridge_init();
+    if (navigation_bridge_ret != ESP_OK) {
+        ESP_LOGW(TAG, "Navigation bridge init failed: %s", esp_err_to_name(navigation_bridge_ret));
+    }
+#if CONFIG_EXAMPLE_HEADLESS_MODE && CONFIG_EXAMPLE_WIFI_AUTO_CONNECT
+    if (s_headless_wifi_got_ip) {
+        esp_err_t repost_ret = post_headless_got_ip_event("cloud modules initialized");
+        if (repost_ret != ESP_OK) {
+            ESP_LOGW(TAG, "Failed to repost Wi-Fi IP event for cloud modules: %s",
+                     esp_err_to_name(repost_ret));
+        }
+    }
+#endif
+    log_runtime_pressure("cloud_modules_ready");
+
+    BaseType_t serial_test_ret = xTaskCreate(serial_test_task,
+                                             "serial_test",
+                                             4096,
+                                             NULL,
+                                             2,
+                                             NULL);
+    if (serial_test_ret != pdPASS) {
+        ESP_LOGW(TAG, "Failed to create serial test task");
+    }
+
+#if CONFIG_SPEECH_PLAYER_ENABLE_BOOT_TEST
+    if (speech_ret == ESP_OK) {
+        speech_ret = speech_player_play_hello_world();
+    }
+    if (speech_ret != ESP_OK) {
+        ESP_LOGW(TAG, "Speech boot test failed: %s", esp_err_to_name(speech_ret));
+    }
+#endif
+
+#if CONFIG_EXAMPLE_HEADLESS_MODE && CONFIG_EXAMPLE_WIFI_AUTO_CONNECT && \
+    (CONFIG_EXAMPLE_CAMERA_STREAM_TEST || CONFIG_EXAMPLE_ENABLE_TINYF_LASER)
+    network_ready_for_sensors = wait_headless_wifi_ready(45000);
+    log_runtime_pressure("wifi_ready_or_timeout");
+#endif
+
+#if CONFIG_EXAMPLE_CAMERA_STREAM_TEST
+    if (!network_ready_for_sensors) {
+        ESP_LOGW(TAG, "Skipping camera startup until Wi-Fi IP is available");
+        if (CAMERA_ENABLE_YOLO_INFERENCE && CAMERA_STREAM_PIXFMT == V4L2_PIX_FMT_RGB565) {
+            runtime_gate_set_yolo_warmup_done();
+        }
+    } else {
+    esp_log_level_set("csi_video", ESP_LOG_WARN);
+    esp_log_level_set("imx219", ESP_LOG_WARN);
+    esp_log_level_set("esp_video_init", ESP_LOG_WARN);
+
+#if CONFIG_EXAMPLE_HEADLESS_MODE
+    ESP_LOGI(TAG, "Headless camera stream mode: skipping LCD preview display");
+#else
     ESP_LOGI(TAG, "Camera preview mode: initializing display before CSI");
     esp_err_t preview_display_ret = init_camera_preview_display();
     if (preview_display_ret != ESP_OK) {
         ESP_LOGE(TAG, "Camera preview display did not start: %s; continuing CSI bring-up",
                  esp_err_to_name(preview_display_ret));
     }
+#endif
+#else
+#if CONFIG_EXAMPLE_HEADLESS_MODE
+    ESP_LOGI(TAG, "Headless mode: skipping display and Brookesia startup");
 #else
     lvgl_port_cfg_t lvgl_cfg = ESP_LVGL_PORT_INIT_CONFIG();
-    // FreeType的gray_convert_glyph函数在栈上分配约16KB缓冲区,需要增加任务栈大小
-    lvgl_cfg.task_stack = 32 * 1024;  // 增加到32KB以支持FreeType渲染
+    // FreeType gray_convert_glyph allocates about 16 KB on stack, so keep LVGL task stack larger.
+    lvgl_cfg.task_stack = 32 * 1024;
 
     bsp_display_cfg_t cfg = {
         .lvgl_port_cfg = lvgl_cfg,
@@ -1041,15 +1805,40 @@ extern "C" void app_main(void)
     bsp_display_unlock();
 #endif
 #endif
+#endif
 
 #if CONFIG_EXAMPLE_CAMERA_I2C_DETECT
     detect_camera_i2c();
 #endif
 
 #if CONFIG_EXAMPLE_CAMERA_STREAM_TEST
+    log_runtime_pressure("camera_start_before");
     esp_err_t camera_ret = start_camera_stream_test();
     if (camera_ret != ESP_OK) {
         ESP_LOGE(TAG, "Camera stream test did not start: %s", esp_err_to_name(camera_ret));
+        if (CAMERA_ENABLE_YOLO_INFERENCE && CAMERA_STREAM_PIXFMT == V4L2_PIX_FMT_RGB565) {
+            runtime_gate_set_yolo_warmup_done();
+        }
+    }
+    log_runtime_pressure("camera_start_after");
+    }
+#endif
+
+#if CONFIG_EXAMPLE_ENABLE_TINYF_LASER
+    if (!network_ready_for_sensors) {
+        ESP_LOGW(TAG, "Skipping TinyF laser startup until Wi-Fi IP is available");
+    } else {
+    log_runtime_pressure("tinyf_task_before");
+    BaseType_t tinyf_task_ret = xTaskCreate(delayed_tinyf_laser_start_task,
+                                            "tinyf_delayed",
+                                            3072,
+                                            NULL,
+                                            3,
+                                            NULL);
+    if (tinyf_task_ret != pdPASS) {
+        ESP_LOGE(TAG, "Failed to create delayed TinyF laser start task");
+    }
+    log_runtime_pressure("tinyf_task_after");
     }
 #endif
 
@@ -1078,6 +1867,6 @@ extern "C" void app_main(void)
             ESP_LOGW("MEM", "WARNING: Internal memory critically low!");
         }
 
-        vTaskDelay(pdMS_TO_TICKS(5000)); // Increased delay to reduce overhead
+        vTaskDelay(pdMS_TO_TICKS(30000));
     }
 }

@@ -1,11 +1,16 @@
 ## IDF Component Manager Manifest File
 dependencies:
   ## Required IDF version
-  idf: ">=5.3"
+  idf: '>=5.3'
   espressif/freetype:
-    version: "*"
+    version: '*'
   espressif/esp-brookesia:
-    version: "0.4.*"
+    version: 0.4.*
+  espressif/esp_wifi_remote:
+    version: 0.14.2
+  espressif/esp_hosted:
+    version: 2.0.13
   esp_video:
-    version: "0.8.*"
+    version: 0.8.*
     public: true
+  espressif/coco_detect: ^0.4.0

@@ -1,0 +1,52 @@
+menu "Outdoor Navigation Bridge"
+
+    config NAVIGATION_BRIDGE_ENABLE
+        bool "Enable outdoor navigation bridge"
+        default y
+        help
+            Start a small HTTP server after Wi-Fi gets an IP address. A phone can
+            POST navigation updates and user questions to the board.
+
+    config NAVIGATION_BRIDGE_HTTP_PORT
+        int "Navigation HTTP server port"
+        default 8080
+        range 80 65535
+        depends on NAVIGATION_BRIDGE_ENABLE
+
+    config NAVIGATION_BRIDGE_MAX_BODY_BYTES
+        int "Maximum JSON body bytes"
+        default 2048
+        range 256 8192
+        depends on NAVIGATION_BRIDGE_ENABLE
+
+    config NAVIGATION_BRIDGE_MIN_NAV_SPEAK_MS
+        int "Minimum interval between navigation announcements"
+        default 6000
+        range 1000 60000
+        depends on NAVIGATION_BRIDGE_ENABLE
+
+    config NAVIGATION_BRIDGE_OFF_ROUTE_REPEAT_MS
+        int "Minimum interval for off-route warnings"
+        default 10000
+        range 2000 120000
+        depends on NAVIGATION_BRIDGE_ENABLE
+
+    config NAVIGATION_BRIDGE_ACTION_NEAR_M
+        int "Near-turn distance in meters"
+        default 12
+        range 3 50
+        depends on NAVIGATION_BRIDGE_ENABLE
+
+    config NAVIGATION_BRIDGE_ACTION_PREPARE_M
+        int "Prepare-turn distance in meters"
+        default 45
+        range 10 150
+        depends on NAVIGATION_BRIDGE_ENABLE
+
+    config NAVIGATION_BRIDGE_ARRIVAL_M
+        int "Arrival distance in meters"
+        default 20
+        range 5 100
+        depends on NAVIGATION_BRIDGE_ENABLE
+
+endmenu

@@ -1,7 +1,7 @@
 idf_component_register(
     SRCS main.cpp
     INCLUDE_DIRS .
-    REQUIRES apps wtdkp4c5_s1_board esp_video esp_cam_sensor imx219_sensor esp_timer esp_mm esp_driver_ppa esp_driver_i2c esp_driver_gpio esp_driver_ledc nvs_flash)
+    REQUIRES apps wtdkp4c5_s1_board speech voice_assistant voice_input cloud_llm cloud_audio cloud_vision navigation_bridge yolo_vehicle_debug tinyf_laser runtime_gate esp_video esp_cam_sensor imx219_sensor esp_timer esp_mm esp_driver_ppa esp_driver_i2c esp_driver_gpio esp_driver_ledc nvs_flash esp_event esp_netif esp_wifi espressif__esp_wifi_remote espressif__esp_hosted)
 
 idf_component_get_property(LVGL_LIB lvgl__lvgl COMPONENT_LIB)
 target_compile_options(
@@ -35,6 +35,7 @@ if(CONFIG_ESP_BROOKESIA_MEMORY_USE_CUSTOM)
     target_compile_options(
         ${ESP_BROOKESIA_LIB}
         PUBLIC
+            -Wno-error=mismatched-new-delete
             "-DESP_BROOKESIA_MEMORY_CUSTOM_MALLOC(x)=heap_caps_aligned_alloc(1, x, MALLOC_CAP_SPIRAM)"  "-DESP_BROOKESIA_MEMORY_CUSTOM_FREE=free"
     )
 endif()

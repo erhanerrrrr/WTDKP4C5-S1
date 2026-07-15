@@ -1,0 +1,86 @@
+menu "Cloud Vision"
+
+    config CLOUD_VISION_ENABLE
+        bool "Enable cloud vision question answering"
+        default y
+        help
+            Capture a downsampled camera frame, upload it with a user question to
+            a vision-capable cloud model, then emit a TTS request with the answer.
+
+    config CLOUD_VISION_API_BASE_URL
+        string "Vision API URL"
+        default "https://api.xiaomimimo.com/v1/chat/completions"
+        depends on CLOUD_VISION_ENABLE
+        help
+            Full HTTPS endpoint. The default uses the MiMo OpenAI-compatible
+            Chat Completions vision endpoint with image_url content items.
+
+    config CLOUD_VISION_MODEL
+        string "Vision model name"
+        default "mimo-v2.5"
+        depends on CLOUD_VISION_ENABLE
+
+    config CLOUD_VISION_API_KEY
+        string "Vision API key"
+        default ""
+        depends on CLOUD_VISION_ENABLE
+        help
+            Local-only secret used in the Authorization bearer header. Do not
+            commit a generated sdkconfig containing a real key.
+
+    config CLOUD_VISION_SYSTEM_PROMPT
+        string "Vision assistant system prompt"
+        default "你是视障出行探索伙伴。根据图片和用户问题回答，只说一段中文。普通问题控制在80字内；如果用户要求详细介绍，可以适当更长。优先说明与出行安全相关的位置、障碍和行动建议，不要列清单。如果没有理解用户意思，统一回复：我没有理解您的意思，能再说一遍吗。不要回复“大模型没有返回有效内容”“视觉模型没有返回有效内容”“模型没有返回有效回答”等内部错误提示。"
+        depends on CLOUD_VISION_ENABLE
+
+    config CLOUD_VISION_MAX_WIDTH
+        int "Snapshot width for upload"
+        default 320
+        range 80 640
+        depends on CLOUD_VISION_ENABLE
+
+    config CLOUD_VISION_MAX_HEIGHT
+        int "Snapshot height for upload"
+        default 240
+        range 60 480
+        depends on CLOUD_VISION_ENABLE
+
+    config CLOUD_VISION_SNAPSHOT_MIN_INTERVAL_MS
+        int "Minimum interval between cached snapshots"
+        default 500
+        range 100 5000
+        depends on CLOUD_VISION_ENABLE
+
+    config CLOUD_VISION_JPEG_QUALITY
+        int "JPEG quality"
+        default 75
+        range 20 95
+        depends on CLOUD_VISION_ENABLE
+
+    config CLOUD_VISION_HTTP_TIMEOUT_MS
+        int "HTTP timeout in milliseconds"
+        default 60000
+        range 5000 120000
+        depends on CLOUD_VISION_ENABLE
+
+    config CLOUD_VISION_MAX_RESPONSE_BYTES
+        int "Maximum response bytes"
+        default 8192
+        range 1024 65536
+        depends on CLOUD_VISION_ENABLE
+
+    config CLOUD_VISION_ENABLE_PROACTIVE_SCAN
+        bool "Enable proactive street scan"
+        default y
+        depends on CLOUD_VISION_ENABLE
+        help
+            Periodically ask the vision model to summarize the current scene
+            without a user question. This gives the user a street-scanning feel.
+
+    config CLOUD_VISION_PROACTIVE_SCAN_INTERVAL_MS
+        int "Proactive street scan interval in milliseconds"
+        default 60000
+        range 10000 600000
+        depends on CLOUD_VISION_ENABLE_PROACTIVE_SCAN
+
+endmenu

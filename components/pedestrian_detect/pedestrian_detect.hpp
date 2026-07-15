@@ -15,4 +15,10 @@ public:
     typedef enum { PICO_S8_V1 } model_type_t;
     PedestrianDetect(const char *sdcard_model_dir = nullptr,
                      model_type_t model_type = static_cast<model_type_t>(CONFIG_PEDESTRIAN_DETECT_MODEL_TYPE));
+
+private:
+    void load_model() override;
+
+    model_type_t m_model_type;
+    char m_sdcard_model_dir[128];
 };

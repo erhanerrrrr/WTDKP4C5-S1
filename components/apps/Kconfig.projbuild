@@ -1,8 +1,17 @@
 menu "Video Configuration"
 
+    config EXAMPLE_HEADLESS_MODE
+        bool "Run without LCD display"
+        default y
+        help
+            Skip MIPI DSI, LVGL, backlight, and Brookesia display startup. Use
+            this when the LCD panel is removed and the board should run camera,
+            TinyF, speech, and cloud services without a screen.
+
     config EXAMPLE_DISPLAY_TEST_ONLY
         bool "Run display-only test screen"
         default y
+        depends on !EXAMPLE_HEADLESS_MODE
         help
             Show a simple LVGL test screen without requiring touch, Wi-Fi, or camera.
 
@@ -16,14 +25,42 @@ menu "Video Configuration"
     config EXAMPLE_ENABLE_SETTINGS_APP
         bool "Enable Settings app"
         default n
+        depends on !EXAMPLE_HEADLESS_MODE
         help
             Enable this only after ESP-Hosted Wi-Fi remote is configured and stable.
 
     config EXAMPLE_ENABLE_CAMERA_APP
         bool "Enable Camera app"
         default n
+        depends on !EXAMPLE_HEADLESS_MODE
         help
             Enable this only after a supported MIPI CSI camera sensor is configured.
+
+    config EXAMPLE_BOOT_START_CAMERA_APP
+        bool "Start Camera app automatically after boot"
+        default y
+        depends on EXAMPLE_ENABLE_CAMERA_APP && !EXAMPLE_DISPLAY_TEST_ONLY
+        help
+            Launch the Camera app through the Brookesia app event path after the
+            phone shell is initialized.
+
+    choice EXAMPLE_CAMERA_BOOT_DETECT_MODE
+        prompt "Camera detection mode after app start"
+        default EXAMPLE_CAMERA_BOOT_DETECT_PEDESTRIAN
+        depends on EXAMPLE_ENABLE_CAMERA_APP
+        help
+            Select the AI detection mode that should be enabled when the Camera
+            app starts.
+
+        config EXAMPLE_CAMERA_BOOT_DETECT_NORMAL
+            bool "Normal preview"
+
+        config EXAMPLE_CAMERA_BOOT_DETECT_PEDESTRIAN
+            bool "Pedestrian detection"
+
+        config EXAMPLE_CAMERA_BOOT_DETECT_FACE
+            bool "Face detection"
+    endchoice
 
     config EXAMPLE_CAMERA_I2C_DETECT
         bool "Probe IMX219 camera over I2C"
@@ -97,6 +134,62 @@ menu "Video Configuration"
     config EXAMPLE_ENABLE_PRINT_FPS_RATE_VALUE
         bool "enable print fps rate value"
         default y
+
+    menu "Wi-Fi Autoconnect"
+
+        config EXAMPLE_WIFI_AUTO_CONNECT
+            bool "Connect Wi-Fi automatically after boot"
+            default y
+            depends on EXAMPLE_ENABLE_SETTINGS_APP || EXAMPLE_HEADLESS_MODE
+            help
+                Use the SSID and password configured below to connect at boot.
+                Keep the default empty strings in version control and set real
+                credentials only in local sdkconfig or menuconfig.
+
+        config EXAMPLE_WIFI_AUTO_CONNECT_SSID
+            string "Auto-connect Wi-Fi SSID"
+            default ""
+            depends on EXAMPLE_WIFI_AUTO_CONNECT
+
+        config EXAMPLE_WIFI_AUTO_CONNECT_PASSWORD
+            string "Auto-connect Wi-Fi password"
+            default ""
+            depends on EXAMPLE_WIFI_AUTO_CONNECT
+
+        config EXAMPLE_WIFI_AUTO_RECONNECT
+            bool "Reconnect configured Wi-Fi after disconnection"
+            default y
+            depends on EXAMPLE_WIFI_AUTO_CONNECT
+
+        config EXAMPLE_WIFI_STATIC_IP
+            bool "Use static IPv4 address instead of DHCP"
+            default n
+            depends on EXAMPLE_WIFI_AUTO_CONNECT
+            help
+                Disable the Wi-Fi STA DHCP client and use the IPv4 settings below.
+                Enable this only when the phone hotspot/router subnet is stable.
+
+        config EXAMPLE_WIFI_STATIC_IP_ADDR
+            string "Static IPv4 address"
+            default "10.174.93.156"
+            depends on EXAMPLE_WIFI_STATIC_IP
+
+        config EXAMPLE_WIFI_STATIC_GATEWAY
+            string "Static IPv4 gateway"
+            default "10.174.93.103"
+            depends on EXAMPLE_WIFI_STATIC_IP
+
+        config EXAMPLE_WIFI_STATIC_NETMASK
+            string "Static IPv4 netmask"
+            default "255.255.255.0"
+            depends on EXAMPLE_WIFI_STATIC_IP
+
+        config EXAMPLE_WIFI_STATIC_DNS
+            string "Static IPv4 DNS server"
+            default "10.174.93.103"
+            depends on EXAMPLE_WIFI_STATIC_IP
+
+    endmenu
 
     config EXAMPLE_ENABLE_CAM_SENSOR_PIC_VFLIP
         bool "Enable Camera Sensor Picture Vertical Flip"
