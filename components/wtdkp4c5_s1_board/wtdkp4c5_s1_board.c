@@ -458,14 +458,14 @@ esp_err_t bsp_display_brightness_init(void)
         .speed_mode = LEDC_LOW_SPEED_MODE,
         .channel = LCD_LEDC_CH,
         .intr_type = LEDC_INTR_DISABLE,
-        .timer_sel = 1,
+        .timer_sel = BOARD_RESOURCE_LCD_BACKLIGHT_LEDC_TIMER,
         .duty = 0,
         .hpoint = 0,
     };
     const ledc_timer_config_t LCD_backlight_timer = {
         .speed_mode = LEDC_LOW_SPEED_MODE,
         .duty_resolution = LEDC_TIMER_10_BIT,
-        .timer_num = 1,
+        .timer_num = BOARD_RESOURCE_LCD_BACKLIGHT_LEDC_TIMER,
         .freq_hz = 5000,
         .clk_cfg = LEDC_USE_PLL_DIV_CLK,
     };
@@ -479,10 +479,10 @@ esp_err_t bsp_display_brightness_deinit(void)
 {
     const ledc_timer_config_t LCD_backlight_timer = {
         .speed_mode = LEDC_LOW_SPEED_MODE,
-        .timer_num = 1,
+        .timer_num = BOARD_RESOURCE_LCD_BACKLIGHT_LEDC_TIMER,
         .deconfigure = 1,
     };
-    BSP_ERROR_CHECK_RETURN_ERR(ledc_timer_pause(LEDC_LOW_SPEED_MODE, 1));
+    BSP_ERROR_CHECK_RETURN_ERR(ledc_timer_pause(LEDC_LOW_SPEED_MODE, BOARD_RESOURCE_LCD_BACKLIGHT_LEDC_TIMER));
     BSP_ERROR_CHECK_RETURN_ERR(ledc_timer_config(&LCD_backlight_timer));
     return ESP_OK;
 }

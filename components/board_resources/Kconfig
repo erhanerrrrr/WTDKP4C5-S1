@@ -1,0 +1,45 @@
+menu "Board Resource Validation"
+
+    config BOARD_RESOURCES_STRICT_BUILD_CHECK
+        bool "Fail the build when a known GPIO conflict is present"
+        default n
+        help
+            Turn known active GPIO collisions into a compile-time failure. Keep
+            this disabled while diagnosing an existing board configuration;
+            runtime validation still rejects an unsafe C5 transport.
+
+    config BOARD_RESOURCES_REQUIRE_CONFIRMED_C5_PINOUT
+        bool "Require a confirmed P4-C5 pinout before enabling transport"
+        default y
+        help
+            The carrier schematic identifies the C5 and P4 pins but does not
+            document the module-internal P4-C5 routing. Require hardware or
+            module documentation confirmation before treating the transport as
+            safe. This option does not change any GPIO value.
+
+    config BOARD_RESOURCES_C5_PINOUT_CONFIRMED
+        bool "P4-C5 pinout has been verified on this exact board revision"
+        default n
+        help
+            Enable manually only after the active transport, all data pins and
+            reset pin have been checked against the exact board/module revision
+            and a matching C5 firmware image. It is not a credential.
+
+    config BOARD_RESOURCES_C5_PINOUT_SIGNATURE
+        string "Confirmed transport/controller/GPIO signature"
+        default ""
+        depends on BOARD_RESOURCES_C5_PINOUT_CONFIRMED
+        help
+            Copy the exact non-sensitive signature printed by board_resources
+            only after checking it against the exact board revision and the C5
+            firmware. The confirmation becomes invalid automatically if the
+            transport, controller, or any transport GPIO later changes.
+
+    config BOARD_RESOURCES_LOG_INACTIVE_ALIASES
+        bool "Log inactive and reserved GPIO aliases"
+        default n
+        help
+            Include inactive aliases such as USB D+/D- in the startup report.
+            Active resources and all conflicts are always logged.
+
+endmenu

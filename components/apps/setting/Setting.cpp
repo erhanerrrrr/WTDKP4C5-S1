@@ -5,15 +5,21 @@
  */
 
 #include <cmath>
+#include <atomic>
+#include <cstdlib>
+#include <cstring>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_log.h"
 #include "esp_err.h"
 #include "esp_wifi.h"
+#include "esp_wifi_remote.h"
 #include "esp_check.h"
 #include "esp_memory_utils.h"
 #include "esp_mac.h"
 #include "bsp/esp-bsp.h"
+#include "board_resources.h"
+#include "connectivity_service.h"
 #include "nvs.h"
 
 #include "ui/ui.h"
@@ -32,6 +38,7 @@
 #define WIFI_SCAN_TASK_STACK_SIZE       (1024 * 6)
 #define WIFI_SCAN_TASK_PRIORITY         (1)
 #define WIFI_SCAN_TASK_PERIOD_MS        (5 * 1000)
+#define WIFI_ATTACH_RETRY_PERIOD_MS     (10 * 1000)
 
 #define WIFI_CONNECT_TASK_STACK_SIZE    (1024 * 4)
 #define WIFI_CONNECT_TASK_PRIORITY      (4)
@@ -73,9 +80,23 @@ static const char TAG[] = "EUI_Setting";
 TaskHandle_t wifi_scan_handle_task;
 
 static EventGroupHandle_t s_wifi_event_group;
+static bool s_wifi_event_handler_registered;
+static std::atomic_bool s_wifi_connect_task_active{false};
 
-static char st_wifi_ssid[32];
-static char st_wifi_password[64];
+static char st_wifi_ssid[sizeof(wifi_sta_config_t::ssid) + 1];
+
+typedef struct {
+    AppSettings *app;
+    wifi_config_t config;
+} wifi_connect_task_arg_t;
+
+static void clear_sensitive_memory(void *data, size_t size)
+{
+    volatile uint8_t *cursor = static_cast<volatile uint8_t *>(data);
+    while (cursor != nullptr && size-- > 0) {
+        *cursor++ = 0;
+    }
+}
 
 static uint8_t base_mac_addr[6] = {0};
 static char mac_str[18] = {0};
@@ -102,6 +123,44 @@ typedef enum {
     WIFI_EVENT_UI_INIT_DONE = BIT(2),
     WIFI_EVENT_SCANING = BIT(3)
 } wifi_event_id_t;
+
+static EventBits_t wifi_event_bits(void)
+{
+    return s_wifi_event_group != nullptr ? xEventGroupGetBits(s_wifi_event_group) : 0;
+}
+
+static void wifi_event_set_bits(EventBits_t bits)
+{
+    if (s_wifi_event_group != nullptr) {
+        xEventGroupSetBits(s_wifi_event_group, bits);
+    }
+}
+
+static void wifi_event_clear_bits(EventBits_t bits)
+{
+    if (s_wifi_event_group != nullptr) {
+        xEventGroupClearBits(s_wifi_event_group, bits);
+    }
+}
+
+static void finish_wifi_scan_ui(bool show_results)
+{
+    if (!bsp_display_lock(100)) {
+        return;
+    }
+    if (show_results && !(wifi_event_bits() & WIFI_EVENT_SCANING)) {
+        bsp_display_unlock();
+        return;
+    }
+    if (show_results) {
+        lv_obj_clear_flag(ui_PanelScreenSettingWiFiList, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(ui_PanelScreenSettingWiFiList, LV_OBJ_FLAG_HIDDEN);
+    }
+    lv_obj_add_flag(ui_SpinnerScreenSettingWiFi, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(ui_SwitchPanelScreenSettingWiFiSwitch, LV_OBJ_FLAG_CLICKABLE);
+    bsp_display_unlock();
+}
 
 LV_IMG_DECLARE(img_app_setting);
 extern lv_obj_t *ui_Min;
@@ -143,7 +202,7 @@ bool AppSettings::run(void)
     // Upate UI by NVS parametres
     updateUiByNvsParam();
 
-    xEventGroupSetBits(s_wifi_event_group, WIFI_EVENT_UI_INIT_DONE);
+    wifi_event_set_bits(WIFI_EVENT_UI_INIT_DONE);
 
     return true;
 }
@@ -157,7 +216,7 @@ bool AppSettings::back(void)
     } else if (_screen_index != UI_MAIN_SETTING_INDEX) {
         lv_scr_load(ui_ScreenSettingMain);
     } else {
-        while(xEventGroupGetBits(s_wifi_event_group) & WIFI_EVENT_SCANING) {
+        while(wifi_event_bits() & WIFI_EVENT_SCANING) {
             ESP_LOGI(TAG, "WiFi is scanning, please wait");
             vTaskDelay(pdMS_TO_TICKS(100));
             stopWifiScan();
@@ -170,7 +229,7 @@ bool AppSettings::back(void)
 
 bool AppSettings::close(void)
 {
-    while(xEventGroupGetBits(s_wifi_event_group) & WIFI_EVENT_SCANING) {
+    while(wifi_event_bits() & WIFI_EVENT_SCANING) {
         ESP_LOGI(TAG, "WiFi is scanning, please wait");
         vTaskDelay(pdMS_TO_TICKS(100));
         stopWifiScan();
@@ -183,6 +242,16 @@ bool AppSettings::close(void)
 
 bool AppSettings::init(void)
 {
+    if (s_wifi_event_group == nullptr) {
+        s_wifi_event_group = xEventGroupCreate();
+    }
+    if (s_wifi_event_group == nullptr) {
+        ESP_LOGE(TAG, "Wi-Fi event group allocation failed");
+        return false;
+    }
+    wifi_event_clear_bits(WIFI_EVENT_CONNECTED | WIFI_EVENT_INIT_DONE |
+                          WIFI_EVENT_UI_INIT_DONE | WIFI_EVENT_SCANING);
+
     ESP_Brookesia_Phone *phone = getPhone();
     ESP_Brookesia_PhoneHome& home = phone->getHome();
     status_bar = home.getStatusBar();
@@ -198,6 +267,9 @@ bool AppSettings::init(void)
     _nvs_param_map[NVS_KEY_DISPLAY_BRIGHTNESS] = max(min((int)_nvs_param_map[NVS_KEY_DISPLAY_BRIGHTNESS], SCREEN_BRIGHTNESS_MAX), SCREEN_BRIGHTNESS_MIN);
     // Load NVS parameters if exist
     loadNvsParam();
+    // Wi-Fi enablement is a live connectivity-service state, not a second owner.
+    _nvs_param_map[NVS_KEY_WIFI_ENABLE] =
+        connectivity_service_reconnect_enabled() ? 1 : 0;
     // Update System parameters
     bsp_display_brightness_set(_nvs_param_map[NVS_KEY_DISPLAY_BRIGHTNESS]);
 
@@ -245,6 +317,8 @@ void AppSettings::extraUiInit(void)
     // Switch
     lv_obj_add_event_cb(ui_SwitchPanelScreenSettingWiFiSwitch, onSwitchPanelScreenSettingWiFiSwitchValueChangeEventCallback,
                         LV_EVENT_VALUE_CHANGED, this);
+    // Connectivity is owned by the central service; keep controls inert until attachment succeeds.
+    lv_obj_clear_flag(ui_SwitchPanelScreenSettingWiFiSwitch, LV_OBJ_FLAG_CLICKABLE);
     // List
     // lv_obj_clear_flag(ui_PanelScreenSettingWiFiList, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_scroll_dir(ui_PanelScreenSettingWiFiList, LV_DIR_VER);
@@ -285,7 +359,7 @@ void AppSettings::extraUiInit(void)
         lv_obj_add_flag(wifi_connect[i], LV_OBJ_FLAG_HIDDEN);
 
         lv_obj_add_event_cb(panel_wifi_btn[i], onButtonWifiListClickedEventCallback, LV_EVENT_CLICKED, (void*)label_wifi_ssid[i]);
-        if(!(xEventGroupGetBits(s_wifi_event_group) & WIFI_EVENT_SCANING)) {
+        if(!(wifi_event_bits() & WIFI_EVENT_SCANING)) {
             lv_obj_add_flag(ui_PanelScreenSettingWiFiList, LV_OBJ_FLAG_HIDDEN);
             lv_obj_add_flag(ui_SpinnerScreenSettingWiFi, LV_OBJ_FLAG_HIDDEN);
         }
@@ -400,6 +474,9 @@ bool AppSettings::loadNvsParam(void)
     }
 
     for (auto& key_value : _nvs_param_map) {
+        if (key_value.first == NVS_KEY_WIFI_ENABLE) {
+            continue;
+        }
         err = nvs_get_i32(nvs_handle, key_value.first.c_str(), &key_value.second);
         switch (err) {
         case ESP_OK:
@@ -473,38 +550,55 @@ void AppSettings::updateUiByNvsParam(void)
 
 esp_err_t AppSettings::initWifi()
 {
-    s_wifi_event_group = xEventGroupCreate();
-    xEventGroupClearBits(s_wifi_event_group, WIFI_EVENT_CONNECTED);
-    xEventGroupClearBits(s_wifi_event_group, WIFI_EVENT_INIT_DONE);
-    xEventGroupClearBits(s_wifi_event_group, WIFI_EVENT_SCANING);
-    if(!(xEventGroupGetBits(s_wifi_event_group) & WIFI_EVENT_UI_INIT_DONE)) {
-        xEventGroupClearBits(s_wifi_event_group, WIFI_EVENT_UI_INIT_DONE);
+    if (!board_resources_transport_is_safe()) {
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    if (s_wifi_event_group == nullptr) {
+        return ESP_ERR_NO_MEM;
     }
 
-    ESP_ERROR_CHECK(esp_netif_init());
-    esp_event_loop_create_default();
-    esp_netif_t *sta_netif = esp_netif_create_default_wifi_sta();
-    assert(sta_netif);
-    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
-    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
+    wifi_mode_t current_mode = WIFI_MODE_NULL;
+    esp_err_t ret = esp_wifi_get_mode(&current_mode);
+    if (ret != ESP_OK) {
+        return ret;
+    }
+    if (current_mode != WIFI_MODE_STA && current_mode != WIFI_MODE_APSTA) {
+        return ESP_ERR_INVALID_STATE;
+    }
 
-    esp_event_handler_instance_t instance_any_id;
-    ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT,
-                                                        ESP_EVENT_ANY_ID,
-                                                        &wifiEventHandler,
-                                                        this,
-                                                        &instance_any_id));
+    if (!s_wifi_event_handler_registered) {
+        ESP_RETURN_ON_ERROR(esp_event_handler_instance_register(WIFI_REMOTE_EVENT,
+                                                                ESP_EVENT_ANY_ID,
+                                                                &wifiEventHandler,
+                                                                this,
+                                                                nullptr),
+                            TAG, "Wi-Fi event handler registration failed");
+        s_wifi_event_handler_registered = true;
+    }
 
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
-    ESP_ERROR_CHECK(esp_wifi_start());
+    wifi_ap_record_t ap_info = {};
+    if (esp_wifi_sta_get_ap_info(&ap_info) == ESP_OK) {
+        wifi_event_set_bits(WIFI_EVENT_CONNECTED);
+    } else {
+        wifi_event_clear_bits(WIFI_EVENT_CONNECTED);
+    }
 
     return ESP_OK;
 }
 
 void AppSettings::startWifiScan(void)
 {
+    if (!board_resources_transport_is_safe() ||
+        !(wifi_event_bits() & WIFI_EVENT_INIT_DONE)) {
+        ESP_LOGW(TAG, "Wi-Fi controls remain unavailable until central connectivity is ready");
+        wifi_event_clear_bits(WIFI_EVENT_SCANING);
+        lv_obj_add_flag(ui_PanelScreenSettingWiFiList, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_add_flag(ui_SpinnerScreenSettingWiFi, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+
     ESP_LOGI(TAG, "Start Wi-Fi scan");
-    xEventGroupSetBits(s_wifi_event_group, WIFI_EVENT_SCANING);
+    wifi_event_set_bits(WIFI_EVENT_SCANING);
     lv_obj_clear_flag(ui_SpinnerScreenSettingWiFi, LV_OBJ_FLAG_HIDDEN);
     lv_obj_clear_flag(ui_SwitchPanelScreenSettingWiFiSwitch, LV_OBJ_FLAG_CLICKABLE);
 }
@@ -512,7 +606,8 @@ void AppSettings::startWifiScan(void)
 void AppSettings::stopWifiScan(void)
 {
     ESP_LOGI(TAG, "Stop Wi-Fi scan");
-    xEventGroupClearBits(s_wifi_event_group, WIFI_EVENT_SCANING);
+    (void)connectivity_service_stop_scan();
+    wifi_event_clear_bits(WIFI_EVENT_SCANING);
     lv_obj_add_flag(ui_PanelScreenSettingWiFiList, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(ui_SpinnerScreenSettingWiFi, LV_OBJ_FLAG_HIDDEN);
     deinitWifiListButton();
@@ -520,43 +615,43 @@ void AppSettings::stopWifiScan(void)
 
 void AppSettings::scanWifiAndUpdateUi(void)
 {
-    bool psk_flag = false;
-
     uint16_t number = SCAN_LIST_SIZE;
     wifi_ap_record_t ap_info[SCAN_LIST_SIZE];
     uint16_t ap_count = 0;
     memset(ap_info, 0, sizeof(ap_info));
 
-    esp_wifi_start();
-    esp_wifi_scan_start(NULL, true);
-    ESP_ERROR_CHECK(esp_wifi_scan_get_ap_num(&ap_count));
-
-    if (ap_count == 0) {
-        ESP_LOGI(TAG, "No APs found");
+    esp_err_t ret = connectivity_service_scan(ap_info, &number, &ap_count);
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "Wi-Fi scan failed: %s", esp_err_to_name(ret));
+        finish_wifi_scan_ui(false);
         return;
     }
 
-    ESP_ERROR_CHECK(esp_wifi_scan_get_ap_records(&number, ap_info));
+    if (ap_count == 0) {
+        ESP_LOGI(TAG, "No APs found");
+        finish_wifi_scan_ui(false);
+        return;
+    }
+
 #if ENABLE_DEBUG_LOG
     ESP_LOGI(TAG, "Total APs scanned = %u", ap_count);
 #endif
 
-    bsp_display_lock(0);
-    if(xEventGroupGetBits(s_wifi_event_group) & WIFI_EVENT_SCANING) {
-        deinitWifiListButton();
+    if (bsp_display_lock(1000)) {
+        if(wifi_event_bits() & WIFI_EVENT_SCANING) {
+            deinitWifiListButton();
+        }
+        bsp_display_unlock();
     }
-    bsp_display_unlock();
 
     for (int i = 0; (i < SCAN_LIST_SIZE) && (i < ap_count); i++) {
 #if ENABLE_DEBUG_LOG
-        ESP_LOGI(TAG, "SSID \t\t%s", ap_info[i].ssid);
-        ESP_LOGI(TAG, "RSSI \t\t%d", ap_info[i].rssi);
-        ESP_LOGI(TAG, "Channel \t\t%d", ap_info[i].primary);
+        ESP_LOGI(TAG, "AP[%d] RSSI=%d channel=%d SSID=SET",
+                 i, ap_info[i].rssi, ap_info[i].primary);
 #endif
 
-        if(ap_info[i].authmode != WIFI_AUTH_OPEN && ap_info[i].authmode != WIFI_AUTH_OWE) {
-            psk_flag = true;
-        }
+        const bool psk_flag = ap_info[i].authmode != WIFI_AUTH_OPEN &&
+                              ap_info[i].authmode != WIFI_AUTH_OWE;
 #if ENABLE_DEBUG_LOG
         ESP_LOGI(TAG, "psk_flag: %d", psk_flag);
 #endif
@@ -574,13 +669,15 @@ void AppSettings::scanWifiAndUpdateUi(void)
         ESP_LOGI(TAG, "signal_strength: %d", _wifi_signal_strength_level);
 #endif
 
-        bsp_display_lock(0);
-        if(xEventGroupGetBits(s_wifi_event_group) & WIFI_EVENT_SCANING) {
-            initWifiListButton(label_wifi_ssid[i], img_img_wifi_lock[i], wifi_image[i], wifi_connect[i],
-                                ap_info[i].ssid, psk_flag, _wifi_signal_strength_level);     
+        if (bsp_display_lock(1000)) {
+            if(wifi_event_bits() & WIFI_EVENT_SCANING) {
+                initWifiListButton(label_wifi_ssid[i], img_img_wifi_lock[i], wifi_image[i], wifi_connect[i],
+                                   ap_info[i].ssid, psk_flag, _wifi_signal_strength_level);
+            }
+            bsp_display_unlock();
         }
-        bsp_display_unlock();
     }
+    finish_wifi_scan_ui(true);
 }
 
 void AppSettings::initWifiListButton(lv_obj_t* lv_label_ssid, lv_obj_t* lv_img_wifi_lock, lv_obj_t* lv_wifi_img,
@@ -588,7 +685,8 @@ void AppSettings::initWifiListButton(lv_obj_t* lv_label_ssid, lv_obj_t* lv_img_w
 {
     lv_label_set_text_fmt(lv_label_ssid, "%s", (const char*)ssid);
 
-    if (strcmp((const char*)ssid, (const char*)st_wifi_ssid) == 0) {
+    if ((wifi_event_bits() & WIFI_EVENT_CONNECTED) &&
+        strcmp((const char*)ssid, st_wifi_ssid) == 0) {
         lv_obj_clear_flag(lv_wifi_connect, LV_OBJ_FLAG_HIDDEN);
     }
 
@@ -647,7 +745,7 @@ void AppSettings::euiRefresTask(void *arg)
         bsp_display_unlock();
 
         // Update WiFi icon state
-        if((xEventGroupGetBits(s_wifi_event_group) & WIFI_EVENT_CONNECTED)) {
+        if(wifi_event_bits() & WIFI_EVENT_CONNECTED) {
             app_sntp_init();
 
             bsp_display_lock(0);
@@ -690,35 +788,40 @@ err:
 void AppSettings::wifiScanTask(void *arg)
 {
     AppSettings *app = (AppSettings *)arg;
-    esp_err_t ret = ESP_OK;
+    esp_err_t last_attach_error = ESP_OK;
 
     if (app == NULL) {
         ESP_LOGE(TAG, "App instance is NULL");
         goto err;
     }
 
-    ret = app->initWifi();
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Init Wi-Fi failed");
-        goto err;
-    }
-
-    if (ret == ESP_OK) {
-        xEventGroupSetBits(s_wifi_event_group, WIFI_EVENT_INIT_DONE);
-        ESP_LOGI(TAG, "wifi_init done");
-    } else {
-        ESP_LOGE(TAG, "wifi_init failed");
-    }
-
     while (true) {
-        if((xEventGroupGetBits(s_wifi_event_group) & WIFI_EVENT_INIT_DONE) &&
-           (xEventGroupGetBits(s_wifi_event_group) & WIFI_EVENT_UI_INIT_DONE)){
-            lv_obj_add_flag(ui_SwitchPanelScreenSettingWiFiSwitch, LV_OBJ_FLAG_CLICKABLE);
-            xEventGroupClearBits(s_wifi_event_group, WIFI_EVENT_INIT_DONE);
-            xEventGroupClearBits(s_wifi_event_group, WIFI_EVENT_UI_INIT_DONE);
+        if (!(wifi_event_bits() & WIFI_EVENT_INIT_DONE)) {
+            esp_err_t ret = app->initWifi();
+            if (ret != ESP_OK) {
+                if (ret != last_attach_error) {
+                    ESP_LOGW(TAG, "Central Wi-Fi is not ready; Settings remains disabled: %s",
+                             esp_err_to_name(ret));
+                    last_attach_error = ret;
+                }
+                vTaskDelay(pdMS_TO_TICKS(WIFI_ATTACH_RETRY_PERIOD_MS));
+                continue;
+            }
+
+            last_attach_error = ESP_OK;
+            wifi_event_set_bits(WIFI_EVENT_INIT_DONE);
+            ESP_LOGI(TAG, "Settings attached to central Wi-Fi service");
         }
 
-        if(xEventGroupGetBits(s_wifi_event_group) & WIFI_EVENT_SCANING){
+        if ((wifi_event_bits() & WIFI_EVENT_INIT_DONE) &&
+            (wifi_event_bits() & WIFI_EVENT_UI_INIT_DONE)) {
+            bsp_display_lock(0);
+            lv_obj_add_flag(ui_SwitchPanelScreenSettingWiFiSwitch, LV_OBJ_FLAG_CLICKABLE);
+            bsp_display_unlock();
+            wifi_event_clear_bits(WIFI_EVENT_UI_INIT_DONE);
+        }
+
+        if(wifi_event_bits() & WIFI_EVENT_SCANING) {
             app->scanWifiAndUpdateUi();
             vTaskDelay(pdMS_TO_TICKS(WIFI_SCAN_TASK_PERIOD_MS));
         }
@@ -732,67 +835,86 @@ err:
 
 void AppSettings::wifiConnectTask(void *arg)
 {
-    AppSettings *app = (AppSettings *)arg;
-    wifi_config_t wifi_config = { 0 };
+    wifi_connect_task_arg_t *request = static_cast<wifi_connect_task_arg_t *>(arg);
+    AppSettings *app = request != nullptr ? request->app : nullptr;
+    esp_err_t connect_ret = ESP_ERR_INVALID_STATE;
+    EventBits_t bits = 0;
 
-    esp_wifi_disconnect();
-    app->status_bar->setWifiIconState(0);
+    if (request == nullptr || app == nullptr || s_wifi_event_group == nullptr ||
+        !(wifi_event_bits() & WIFI_EVENT_INIT_DONE) ||
+        !board_resources_transport_is_safe()) {
+        ESP_LOGW(TAG, "Wi-Fi connection ignored because central connectivity is unavailable");
+        goto cleanup;
+    }
 
-    memcpy(st_wifi_ssid, lv_label_get_text(ui_LabelScreenSettingVerificationSSID), sizeof(wifi_config.sta.ssid));
-    memcpy(st_wifi_password, lv_textarea_get_text(ui_TextAreaScreenSettingVerificationPassword), sizeof(wifi_config.sta.ssid));
+    if (bsp_display_lock(1000)) {
+        if (!app->_is_ui_del) {
+            app->status_bar->setWifiIconState(0);
+        }
+        bsp_display_unlock();
+    }
+    ESP_LOGI(TAG, "Wi-Fi connection requested from Settings");
+    wifi_event_clear_bits(WIFI_EVENT_CONNECTED);
+    connect_ret = connectivity_service_connect(&request->config);
+    if (connect_ret != ESP_OK) {
+        ESP_LOGW(TAG, "Wi-Fi connection request failed: %s", esp_err_to_name(connect_ret));
+    }
 
-    memcpy(wifi_config.sta.ssid, st_wifi_ssid, sizeof(wifi_config.sta.ssid));
-    memcpy(wifi_config.sta.password, st_wifi_password, sizeof(wifi_config.sta.password));
-
-    ESP_ERROR_CHECK(esp_wifi_start());
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config) );
-
-    ESP_LOGI(TAG, "SSID:%s, password:%s.", wifi_config.sta.ssid, wifi_config.sta.password);
-    esp_wifi_connect();
-
-    EventBits_t bits = xEventGroupWaitBits(s_wifi_event_group,
-            WIFI_EVENT_CONNECTED,
-            pdFALSE,
-            pdFALSE,
-            pdMS_TO_TICKS(WIFI_CONNECT_RET_WAIT_TIME_MS));
+    if (connect_ret == ESP_OK && s_wifi_event_group != nullptr) {
+        bits = xEventGroupWaitBits(s_wifi_event_group,
+                                   WIFI_EVENT_CONNECTED,
+                                   pdFALSE,
+                                   pdFALSE,
+                                   pdMS_TO_TICKS(WIFI_CONNECT_RET_WAIT_TIME_MS));
+    }
 
     if (bits & WIFI_EVENT_CONNECTED) {
         ESP_LOGI(TAG, "Connected successfully");
 
-        if (!app->_is_ui_del) {
-            bsp_display_lock(0);
-            app->processWifiConnect(WIFI_CONNECT_SUCCESS);
+        if (bsp_display_lock(1000)) {
+            if (!app->_is_ui_del) {
+                app->processWifiConnect(WIFI_CONNECT_SUCCESS);
+            }
             bsp_display_unlock();
         }
 
         vTaskDelay(pdMS_TO_TICKS(WIFI_CONNECT_UI_WAIT_TIME_MS));
 
-        if (!app->_is_ui_del) {
-            bsp_display_lock(0);
-            app->processWifiConnect(WIFI_CONNECT_HIDE);
-            lv_textarea_set_text(ui_TextAreaScreenSettingVerificationPassword, "");
-            app->back();
+        if (bsp_display_lock(1000)) {
+            if (!app->_is_ui_del) {
+                app->processWifiConnect(WIFI_CONNECT_HIDE);
+                lv_textarea_set_text(ui_TextAreaScreenSettingVerificationPassword, "");
+                app->back();
+            }
             bsp_display_unlock();
         }
     } else {
         ESP_LOGI(TAG, "Connect failed");
 
-        if (!app->_is_ui_del) {
-            bsp_display_lock(0);
-            app->processWifiConnect(WIFI_CONNECT_FAIL);
+        if (bsp_display_lock(1000)) {
+            if (!app->_is_ui_del) {
+                app->processWifiConnect(WIFI_CONNECT_FAIL);
+            }
             bsp_display_unlock();
         }
 
         vTaskDelay(pdMS_TO_TICKS(WIFI_CONNECT_UI_WAIT_TIME_MS));
 
-        if (!app->_is_ui_del) {
-            bsp_display_lock(0);
-            app->processWifiConnect(WIFI_CONNECT_HIDE);
-            lv_textarea_set_text(ui_TextAreaScreenSettingVerificationPassword, "");
+        if (bsp_display_lock(1000)) {
+            if (!app->_is_ui_del) {
+                app->processWifiConnect(WIFI_CONNECT_HIDE);
+                lv_textarea_set_text(ui_TextAreaScreenSettingVerificationPassword, "");
+            }
             bsp_display_unlock();
         }
     }
 
+cleanup:
+    s_wifi_connect_task_active.store(false);
+    if (request != nullptr) {
+        clear_sensitive_memory(request, sizeof(*request));
+        free(request);
+    }
     vTaskDelete(NULL);
 }
 
@@ -800,26 +922,45 @@ void AppSettings::wifiEventHandler(void* arg, esp_event_base_t event_base, int32
 {
     AppSettings *app = (AppSettings *)arg;
 
-    if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_CONNECTED) {
-        xEventGroupSetBits(s_wifi_event_group, WIFI_EVENT_CONNECTED);
-        ESP_LOGI(TAG, "connected to ap SSID:%s, password:%s.", st_wifi_ssid, st_wifi_password);
-    } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
-        xEventGroupClearBits(s_wifi_event_group, WIFI_EVENT_CONNECTED);
-        ESP_LOGI(TAG, "disconnected from ap SSID:%s, password:%s.", st_wifi_ssid, st_wifi_password);
-        memset(st_wifi_ssid, 0, sizeof(st_wifi_ssid));
+    if (app == nullptr) {
+        return;
+    }
+
+    if (event_base == WIFI_REMOTE_EVENT && event_id == WIFI_EVENT_STA_CONNECTED) {
+        wifi_event_set_bits(WIFI_EVENT_CONNECTED);
+        ESP_LOGI(TAG, "connected to configured Wi-Fi network");
+    } else if (event_base == WIFI_REMOTE_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
+        wifi_event_clear_bits(WIFI_EVENT_CONNECTED);
+        ESP_LOGI(TAG, "disconnected from configured Wi-Fi network");
+        if (bsp_display_lock(20)) {
+            if (!app->_is_ui_del.load()) {
+                app->status_bar->setWifiIconState(0);
+            }
+            bsp_display_unlock();
+        }
 
         // app->back();
-    } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_SCAN_DONE) {
-        if(lv_obj_has_flag(ui_PanelScreenSettingWiFiList, LV_OBJ_FLAG_HIDDEN) &&
-           xEventGroupGetBits(s_wifi_event_group) & WIFI_EVENT_SCANING) {
-            if (!app->_is_ui_del) {
-                bsp_display_lock(0);
+    } else if (event_base == WIFI_REMOTE_EVENT && event_id == WIFI_EVENT_STA_STOP) {
+        wifi_event_clear_bits(WIFI_EVENT_CONNECTED | WIFI_EVENT_INIT_DONE | WIFI_EVENT_SCANING);
+        if (bsp_display_lock(20)) {
+            if (!app->_is_ui_del.load()) {
+                lv_obj_clear_flag(ui_SwitchPanelScreenSettingWiFiSwitch, LV_OBJ_FLAG_CLICKABLE);
+                lv_obj_add_flag(ui_PanelScreenSettingWiFiList, LV_OBJ_FLAG_HIDDEN);
+                lv_obj_add_flag(ui_SpinnerScreenSettingWiFi, LV_OBJ_FLAG_HIDDEN);
+                app->status_bar->setWifiIconState(0);
+            }
+            bsp_display_unlock();
+        }
+    } else if (event_base == WIFI_REMOTE_EVENT && event_id == WIFI_EVENT_SCAN_DONE) {
+        if ((wifi_event_bits() & WIFI_EVENT_SCANING) && bsp_display_lock(20)) {
+            if (!app->_is_ui_del.load() &&
+                lv_obj_has_flag(ui_PanelScreenSettingWiFiList, LV_OBJ_FLAG_HIDDEN)) {
                 lv_obj_clear_flag(ui_PanelScreenSettingWiFiList, LV_OBJ_FLAG_HIDDEN);
                 lv_obj_add_flag(ui_SpinnerScreenSettingWiFi, LV_OBJ_FLAG_HIDDEN);
                 lv_obj_add_flag(ui_SwitchPanelScreenSettingWiFiSwitch, LV_OBJ_FLAG_CLICKABLE);
                 app->status_bar->setWifiIconState(0);
-                bsp_display_unlock();
             }
+            bsp_display_unlock();
         }
     }
 }
@@ -833,13 +974,49 @@ void AppSettings::onKeyboardScreenSettingVerificationClickedEventCallback(lv_eve
 
     lv_keyboard_set_textarea(target, ui_TextAreaScreenSettingVerificationPassword);
 
-    if(lv_keyboard_get_selected_btn(target) == 39) {
+    if (lv_keyboard_get_selected_btn(target) == 39 &&
+        (wifi_event_bits() & WIFI_EVENT_INIT_DONE) &&
+        board_resources_transport_is_safe()) {
+        if (s_wifi_connect_task_active.exchange(true)) {
+            ESP_LOGW(TAG, "Wi-Fi connection request already in progress");
+            goto end;
+        }
+        const char *ssid_text = lv_label_get_text(ui_LabelScreenSettingVerificationSSID);
+        const char *password_text = lv_textarea_get_text(ui_TextAreaScreenSettingVerificationPassword);
+        wifi_connect_task_arg_t *request = static_cast<wifi_connect_task_arg_t *>(
+            calloc(1, sizeof(wifi_connect_task_arg_t)));
+        if (request == nullptr || ssid_text == nullptr || ssid_text[0] == '\0') {
+            ESP_LOGE(TAG, "Wi-Fi connection request allocation or SSID validation failed");
+            free(request);
+            s_wifi_connect_task_active.store(false);
+            goto end;
+        }
+        request->app = app;
+        const size_t ssid_len = strnlen(ssid_text, sizeof(request->config.sta.ssid));
+        const size_t password_len = password_text != nullptr
+                                        ? strnlen(password_text, sizeof(request->config.sta.password))
+                                        : 0;
+        memcpy(request->config.sta.ssid, ssid_text, ssid_len);
+        memcpy(st_wifi_ssid, ssid_text, ssid_len);
+        st_wifi_ssid[ssid_len] = '\0';
+        if (password_len > 0) {
+            memcpy(request->config.sta.password, password_text, password_len);
+        }
+
         app->processWifiConnect(WIFI_CONNECT_RUNNING);
 
         app->stopWifiScan();
 
-        xTaskCreatePinnedToCore(wifiConnectTask, "wifi Connect", WIFI_CONNECT_TASK_STACK_SIZE, app,
-                                WIFI_CONNECT_TASK_PRIORITY, NULL, WIFI_CONNECT_TASK_STACK_CORE);
+        BaseType_t task_ret = xTaskCreatePinnedToCore(
+            wifiConnectTask, "wifi Connect", WIFI_CONNECT_TASK_STACK_SIZE, request,
+            WIFI_CONNECT_TASK_PRIORITY, NULL, WIFI_CONNECT_TASK_STACK_CORE);
+        if (task_ret != pdPASS) {
+            clear_sensitive_memory(request, sizeof(*request));
+            free(request);
+            s_wifi_connect_task_active.store(false);
+            app->processWifiConnect(WIFI_CONNECT_HIDE);
+            ESP_LOGE(TAG, "Wi-Fi connection task creation failed");
+        }
     }
 
 end:
@@ -849,9 +1026,11 @@ end:
 void AppSettings::onScreenLoadEventCallback( lv_event_t * e)
 {
     AppSettings *app = (AppSettings *)lv_event_get_user_data(e);
+    if (app == nullptr) {
+        ESP_LOGE(TAG, "Invalid app pointer");
+        return;
+    }
     SettingScreenIndex_t last_scr_index = app->_screen_index;
-
-    ESP_BROOKESIA_CHECK_NULL_GOTO(app, end, "Invalid app pointer");
 
     for (int i = 0; i < UI_MAX_INDEX; i++) {
         if (app->_screen_list[i] == lv_event_get_target(e)) {
@@ -867,9 +1046,6 @@ void AppSettings::onScreenLoadEventCallback( lv_event_t * e)
     if ((app->_screen_index == UI_WIFI_SCAN_INDEX) && (app->_nvs_param_map[NVS_KEY_WIFI_ENABLE] == true)) {
         app->startWifiScan();
     }
-
-end:
-    return;
 }
 
 void AppSettings::onSwitchPanelScreenSettingWiFiSwitchValueChangeEventCallback( lv_event_t * e) {
@@ -880,20 +1056,19 @@ void AppSettings::onSwitchPanelScreenSettingWiFiSwitchValueChangeEventCallback( 
 
     if (state & LV_STATE_CHECKED) {
         app->_nvs_param_map[NVS_KEY_WIFI_ENABLE] = true;
-        app->setNvsParam(NVS_KEY_WIFI_ENABLE, 1);
         if (app->_screen_index == UI_WIFI_SCAN_INDEX) {
             app->startWifiScan();
         }
     } else {
         app->_nvs_param_map[NVS_KEY_WIFI_ENABLE] = false;
-        app->setNvsParam(NVS_KEY_WIFI_ENABLE, 0);
         if (app->_screen_index == UI_WIFI_SCAN_INDEX) {
             app->stopWifiScan();
-            if (xEventGroupGetBits(s_wifi_event_group) & WIFI_EVENT_CONNECTED) {
-                ESP_ERROR_CHECK(esp_wifi_disconnect());
-                app->status_bar->setWifiIconState(0);
-            }
         }
+        esp_err_t ret = connectivity_service_disconnect();
+        if (ret != ESP_OK) {
+            ESP_LOGW(TAG, "Wi-Fi disconnect request failed: %s", esp_err_to_name(ret));
+        }
+        app->status_bar->setWifiIconState(0);
     }
 
 end:
@@ -917,9 +1092,9 @@ void AppSettings::onButtonWifiListClickedEventCallback(lv_event_t * e)
     lv_scr_load(ui_ScreenSettingVerification);
     lv_label_set_text_fmt(ui_LabelScreenSettingVerificationSSID, "%s", lv_label_get_text(label_wifi_ssid));
 
-    xEventGroupClearBits(s_wifi_event_group, WIFI_EVENT_SCANING);
+    wifi_event_clear_bits(WIFI_EVENT_SCANING);
 
-    esp_wifi_scan_stop();
+    (void)connectivity_service_stop_scan();
 }
 
 void AppSettings::onSwitchPanelScreenSettingBLESwitchValueChangeEventCallback( lv_event_t * e) {

@@ -4,19 +4,28 @@
 #include <string.h>
 
 #include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
 #include "sdkconfig.h"
 
+#define SPEECH_POLICY_TRACK_COUNT 8
+
+typedef struct {
+    bool used;
+    char key[64];
+    char signature[160];
+    int64_t last_emit_us;
+    int64_t last_critical_us;
+} speech_policy_track_t;
+
+static portMUX_TYPE s_mode_lock = portMUX_INITIALIZER_UNLOCKED;
 static speech_policy_mode_t s_mode = SPEECH_POLICY_MODE_EXPLORE;
-static char s_last_signature[160];
-static int64_t s_last_emit_us;
-static int64_t s_last_critical_us;
+static speech_policy_track_t s_tracks[SPEECH_POLICY_TRACK_COUNT];
 
 static speech_policy_priority_t classify_priority(const speech_policy_scene_t *scene)
 {
     if (!scene) {
         return SPEECH_POLICY_PRIORITY_LOW;
     }
-
     if (strcmp(scene->risk ? scene->risk : "", "critical") == 0) {
         return SPEECH_POLICY_PRIORITY_CRITICAL;
     }
@@ -28,10 +37,7 @@ static speech_policy_priority_t classify_priority(const speech_policy_scene_t *s
         strcmp(scene->advice ? scene->advice : "", "slow_down") == 0) {
         return SPEECH_POLICY_PRIORITY_HIGH;
     }
-    if (strcmp(scene->risk ? scene->risk : "", "caution") == 0) {
-        return SPEECH_POLICY_PRIORITY_NORMAL;
-    }
-    if (scene->count > 0) {
+    if (strcmp(scene->risk ? scene->risk : "", "caution") == 0 || scene->count > 0) {
         return SPEECH_POLICY_PRIORITY_NORMAL;
     }
     return SPEECH_POLICY_PRIORITY_LOW;
@@ -43,10 +49,8 @@ static speech_policy_route_t choose_route(const speech_policy_scene_t *scene,
     if (!scene) {
         return SPEECH_POLICY_ROUTE_CLOUD_TTS;
     }
-    if (priority >= SPEECH_POLICY_PRIORITY_HIGH) {
-        return SPEECH_POLICY_ROUTE_LOCAL_WAV;
-    }
-    if (strcmp(scene->object ? scene->object : "", "pedestrian") == 0 ||
+    if (priority >= SPEECH_POLICY_PRIORITY_HIGH ||
+        strcmp(scene->object ? scene->object : "", "pedestrian") == 0 ||
         strcmp(scene->object ? scene->object : "", "face") == 0 ||
         strcmp(scene->object ? scene->object : "", "obstacle") == 0) {
         return SPEECH_POLICY_ROUTE_LOCAL_WAV;
@@ -62,37 +66,22 @@ static const char *choose_speak_style(speech_policy_priority_t priority)
     case SPEECH_POLICY_PRIORITY_HIGH:
         return "short_action";
     case SPEECH_POLICY_PRIORITY_NORMAL:
-        return s_mode == SPEECH_POLICY_MODE_EXPLORE ? "brief_context" : "short_notice";
+        return speech_policy_get_mode() == SPEECH_POLICY_MODE_EXPLORE ? "brief_context" : "short_notice";
     default:
         return "quiet";
     }
 }
 
-static const char *choose_state_hint(const speech_policy_scene_t *scene, const char *signature)
+static void build_key(const speech_policy_scene_t *scene, char *out, size_t out_size)
 {
-    if (!scene || signature[0] == '\0') {
-        return "new";
-    }
-    if (strcmp(signature, s_last_signature) == 0) {
-        return "still_present";
-    }
-    return "new";
+    snprintf(out, out_size, "%s|%s",
+             scene->source ? scene->source : "unknown",
+             scene->object ? scene->object : "unknown");
 }
 
 static void build_signature(const speech_policy_scene_t *scene, char *out, size_t out_size)
 {
-    if (!out || out_size == 0) {
-        return;
-    }
-    if (!scene) {
-        out[0] = '\0';
-        return;
-    }
-
-    int distance_bucket = -1;
-    if (scene->front_distance_mm > 0) {
-        distance_bucket = scene->front_distance_mm / 250;
-    }
+    int distance_bucket = scene->front_distance_mm > 0 ? scene->front_distance_mm / 250 : -1;
     snprintf(out, out_size, "%s|%s|%s|%u|%d|%s|%s",
              scene->source ? scene->source : "unknown",
              scene->object ? scene->object : "unknown",
@@ -103,12 +92,35 @@ static void build_signature(const speech_policy_scene_t *scene, char *out, size_
              scene->advice ? scene->advice : "notice");
 }
 
+static speech_policy_track_t *find_track(const char *key, bool create)
+{
+    speech_policy_track_t *oldest = &s_tracks[0];
+    for (size_t i = 0; i < SPEECH_POLICY_TRACK_COUNT; i++) {
+        if (s_tracks[i].used && strcmp(s_tracks[i].key, key) == 0) {
+            return &s_tracks[i];
+        }
+        if (!s_tracks[i].used) {
+            oldest = &s_tracks[i];
+            if (create) {
+                break;
+            }
+        } else if (s_tracks[i].last_emit_us < oldest->last_emit_us) {
+            oldest = &s_tracks[i];
+        }
+    }
+    if (!create) {
+        return NULL;
+    }
+    memset(oldest, 0, sizeof(*oldest));
+    oldest->used = true;
+    strlcpy(oldest->key, key, sizeof(oldest->key));
+    return oldest;
+}
+
 static bool mode_allows(speech_policy_priority_t priority)
 {
-    if (s_mode == SPEECH_POLICY_MODE_SAFETY) {
-        return priority >= SPEECH_POLICY_PRIORITY_HIGH;
-    }
-    if (s_mode == SPEECH_POLICY_MODE_QA) {
+    const speech_policy_mode_t mode = speech_policy_get_mode();
+    if (mode == SPEECH_POLICY_MODE_SAFETY || mode == SPEECH_POLICY_MODE_QA) {
         return priority >= SPEECH_POLICY_PRIORITY_HIGH;
     }
     return priority >= SPEECH_POLICY_PRIORITY_NORMAL;
@@ -117,26 +129,29 @@ static bool mode_allows(speech_policy_priority_t priority)
 esp_err_t speech_policy_init(void)
 {
 #if CONFIG_SPEECH_POLICY_DEFAULT_MODE_SAFETY
-    s_mode = SPEECH_POLICY_MODE_SAFETY;
+    speech_policy_set_mode(SPEECH_POLICY_MODE_SAFETY);
 #elif CONFIG_SPEECH_POLICY_DEFAULT_MODE_QA
-    s_mode = SPEECH_POLICY_MODE_QA;
+    speech_policy_set_mode(SPEECH_POLICY_MODE_QA);
 #else
-    s_mode = SPEECH_POLICY_MODE_EXPLORE;
+    speech_policy_set_mode(SPEECH_POLICY_MODE_EXPLORE);
 #endif
-    s_last_signature[0] = '\0';
-    s_last_emit_us = 0;
-    s_last_critical_us = 0;
+    memset(s_tracks, 0, sizeof(s_tracks));
     return ESP_OK;
 }
 
 void speech_policy_set_mode(speech_policy_mode_t mode)
 {
+    portENTER_CRITICAL(&s_mode_lock);
     s_mode = mode;
+    portEXIT_CRITICAL(&s_mode_lock);
 }
 
 speech_policy_mode_t speech_policy_get_mode(void)
 {
-    return s_mode;
+    portENTER_CRITICAL(&s_mode_lock);
+    speech_policy_mode_t mode = s_mode;
+    portEXIT_CRITICAL(&s_mode_lock);
+    return mode;
 }
 
 speech_policy_decision_t speech_policy_evaluate_scene(const speech_policy_scene_t *scene)
@@ -150,20 +165,23 @@ speech_policy_decision_t speech_policy_evaluate_scene(const speech_policy_scene_
         .state_hint = "new",
         .suppression_reason = NULL,
     };
-
     if (!scene) {
         decision.suppression_reason = "invalid_scene";
         return decision;
     }
 
-    char signature[sizeof(s_last_signature)];
+    char key[64];
+    char signature[160];
+    build_key(scene, key, sizeof(key));
     build_signature(scene, signature, sizeof(signature));
+    speech_policy_track_t *track = find_track(key, true);
 
     decision.priority = classify_priority(scene);
     decision.route = choose_route(scene, decision.priority);
     decision.interrupt = decision.priority >= SPEECH_POLICY_PRIORITY_HIGH;
     decision.speak_style = choose_speak_style(decision.priority);
-    decision.state_hint = choose_state_hint(scene, signature);
+    const bool same = track->signature[0] != '\0' && strcmp(signature, track->signature) == 0;
+    decision.state_hint = same ? "still_present" : "new";
 
     if (!mode_allows(decision.priority)) {
         decision.suppression_reason = "mode_filter";
@@ -171,36 +189,39 @@ speech_policy_decision_t speech_policy_evaluate_scene(const speech_policy_scene_
     }
 
     const int64_t now_us = esp_timer_get_time();
-    const bool same = strcmp(signature, s_last_signature) == 0;
-    if (same && decision.priority <= SPEECH_POLICY_PRIORITY_NORMAL) {
-        decision.suppression_reason = "still_present_normal";
-        return decision;
-    }
     const int64_t min_interval_us =
-        decision.priority == SPEECH_POLICY_PRIORITY_CRITICAL ? 600000 :
-        decision.priority == SPEECH_POLICY_PRIORITY_HIGH ? 10000000 :
-        10000000;
-
-    if (same && now_us - s_last_emit_us < min_interval_us) {
+        decision.priority == SPEECH_POLICY_PRIORITY_CRITICAL ? 600000 : 10000000;
+    if (same && now_us - track->last_emit_us < min_interval_us) {
         decision.suppression_reason = "duplicate";
         return decision;
     }
-
-    if (decision.priority == SPEECH_POLICY_PRIORITY_CRITICAL &&
-        now_us - s_last_critical_us < 500000 &&
-        same) {
+    if (same && decision.priority == SPEECH_POLICY_PRIORITY_CRITICAL &&
+        now_us - track->last_critical_us < 500000) {
         decision.suppression_reason = "critical_rate_limit";
         return decision;
     }
 
     decision.should_emit = true;
-    strncpy(s_last_signature, signature, sizeof(s_last_signature) - 1);
-    s_last_signature[sizeof(s_last_signature) - 1] = '\0';
-    s_last_emit_us = now_us;
+    strlcpy(track->signature, signature, sizeof(track->signature));
+    track->last_emit_us = now_us;
     if (decision.priority == SPEECH_POLICY_PRIORITY_CRITICAL) {
-        s_last_critical_us = now_us;
+        track->last_critical_us = now_us;
     }
     return decision;
+}
+
+void speech_policy_clear_hazard(const char *source, const char *object)
+{
+    speech_policy_scene_t scene = {
+        .source = source,
+        .object = object,
+    };
+    char key[64];
+    build_key(&scene, key, sizeof(key));
+    speech_policy_track_t *track = find_track(key, false);
+    if (track != NULL) {
+        memset(track, 0, sizeof(*track));
+    }
 }
 
 const char *speech_policy_mode_to_string(speech_policy_mode_t mode)
@@ -232,11 +253,5 @@ const char *speech_policy_priority_to_string(speech_policy_priority_t priority)
 
 const char *speech_policy_route_to_string(speech_policy_route_t route)
 {
-    switch (route) {
-    case SPEECH_POLICY_ROUTE_LOCAL_WAV:
-        return "local_wav";
-    case SPEECH_POLICY_ROUTE_CLOUD_TTS:
-    default:
-        return "cloud_tts";
-    }
+    return route == SPEECH_POLICY_ROUTE_LOCAL_WAV ? "local_wav" : "cloud_tts";
 }

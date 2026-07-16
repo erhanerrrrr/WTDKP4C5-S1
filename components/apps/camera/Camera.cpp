@@ -4,524 +4,322 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <string.h>
+#include "Camera.hpp"
+
+#include <inttypes.h>
+#include <stdio.h>
 #include "esp_err.h"
 #include "esp_log.h"
-#include "esp_check.h"
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
-#include "freertos/semphr.h"
-#include "esp_video_init.h"
-#include "esp_cache.h"
-#include "esp_heap_caps.h"
-#include "esp_private/esp_cache_private.h"
 #include "esp_timer.h"
-#include "esp_check.h"
-#include "esp_heap_caps.h"
-#include "driver/ppa.h"
-
-#include "bsp/esp-bsp.h"
-
-#include "esp_lcd_touch_gt911.h"
-
-#include "app_video.h"
-#include "app_pedestrian_detect.h"
-#include "app_humanface_detect.h"
-#include "app_camera_pipeline.hpp"
-#include "Camera.hpp"
-#include "ui/ui.h"
-
-#define ALIGN_UP_BY(num, align) (((num) + ((align) - 1)) & ~((align) - 1))
-
-#define CAMERA_INIT_TASK_WAIT_MS            (1000)
-#define DETECT_NUM_MAX                      (10)
-#define FPS_PRINT                           (1)
-
-using namespace std;
-
-typedef enum {
-    CAMERA_EVENT_TASK_RUN = BIT(0),
-    CAMERA_EVENT_DELETE = BIT(1),
-    CAMERA_EVENT_PED_DETECT = BIT(2),
-    CAMERA_EVENT_HUMAN_DETECT = BIT(3),
-} camera_event_id_t;
+#include "speech_semantics.h"
 
 LV_IMG_DECLARE(img_app_camera);
 
 static const char *TAG = "Camera";
 
-// AI detection variables
-// static void **detect_buf;
-static vector<vector<int>> detect_bound;
-static vector<vector<int>> detect_keypoints;
-static std::list<dl::detect::result_t> detect_results;
-static PedestrianDetect *ped_detect = NULL;
-static HumanFaceDetect *hum_detect = NULL;
-static pipeline_handle_t feed_pipeline;
-static pipeline_handle_t detect_pipeline;
+static const char *health_name(observation_health_t health)
+{
+    switch (health) {
+    case OBSERVATION_HEALTH_OK:
+        return "READY";
+    case OBSERVATION_HEALTH_DEGRADED:
+        return "DEGRADED";
+    case OBSERVATION_HEALTH_UNAVAILABLE:
+        return "UNAVAILABLE";
+    case OBSERVATION_HEALTH_STALE:
+        return "STALE";
+    case OBSERVATION_HEALTH_UNKNOWN:
+    default:
+        return "UNKNOWN";
+    }
+}
 
-// Other variables
-static lv_obj_t *btn_label = NULL;
-static size_t data_cache_line_size = 0;
-static ppa_client_handle_t ppa_client_srm_handle = NULL;
-static EventGroupHandle_t camera_event_group;
+static lv_color_t health_color(observation_health_t health)
+{
+    switch (health) {
+    case OBSERVATION_HEALTH_OK:
+        return lv_color_hex(0x37B26C);
+    case OBSERVATION_HEALTH_DEGRADED:
+        return lv_color_hex(0xE4A11B);
+    case OBSERVATION_HEALTH_UNAVAILABLE:
+        return lv_color_hex(0xD34D4D);
+    case OBSERVATION_HEALTH_STALE:
+        return lv_color_hex(0x8A9199);
+    case OBSERVATION_HEALTH_UNKNOWN:
+    default:
+        return lv_color_hex(0x69727D);
+    }
+}
 
-static void camera_video_frame_operation(uint8_t *camera_buf, uint8_t camera_buf_index, 
-                                       uint32_t camera_buf_hes, uint32_t camera_buf_ves, 
-                                       size_t camera_buf_len);
-
-static bool ppa_trans_done_cb(ppa_client_handle_t ppa_client, ppa_event_data_t *event_data, void *user_data);
+static const char *object_name(uint8_t object)
+{
+    switch (object) {
+    case SPEECH_OBJECT_PEDESTRIAN:
+        return "Pedestrian";
+    case SPEECH_OBJECT_FACE:
+        return "Face";
+    case SPEECH_OBJECT_VEHICLE:
+        return "Vehicle";
+    case SPEECH_OBJECT_OBSTACLE:
+        return "Obstacle";
+    case SPEECH_OBJECT_TRAFFIC_LIGHT:
+        return "Traffic light";
+    default:
+        return "Object";
+    }
+}
 
 Camera::Camera(uint16_t hor_res, uint16_t ver_res):
-    ESP_Brookesia_PhoneApp("Camera", &img_app_camera, false),  // auto_resize_visual_area
-    _screen_index(SCREEN_CAMERA_SHOT),
-    _hor_res(hor_res),
-    _ver_res(ver_res),
-    _img_album_dsc_size(hor_res > ver_res ? ver_res : hor_res),
-    _img_album_buffer(NULL),
-    _camera_init_sem(NULL),
-    _camera_ctlr_handle(0)
+    ESP_Brookesia_PhoneApp("Camera", &img_app_camera, true),
+    _vision_state{},
+    _subscribed(false),
+    _active(false),
+    _ui_timer(nullptr),
+    _health_dot(nullptr),
+    _health_label(nullptr),
+    _summary_label(nullptr),
+    _direction_label(nullptr),
+    _frame_label(nullptr)
 {
-    _img_album_buf_bytes = _img_album_dsc_size * _img_album_dsc_size * sizeof(lv_color_t);
+    (void)hor_res;
+    (void)ver_res;
+    portMUX_INITIALIZE(&_state_lock);
 }
 
 Camera::~Camera()
 {
+    _active = false;
+    if (_ui_timer != nullptr) {
+        lv_timer_pause(_ui_timer);
+    }
+    clearUiHandles();
+    if (_subscribed) {
+        esp_err_t ret = observation_bus_unsubscribe(observationHandler, this);
+        if (ret != ESP_OK && ret != ESP_ERR_NOT_FOUND) {
+            ESP_LOGW(TAG, "Observation unsubscribe failed: %s", esp_err_to_name(ret));
+        }
+        _subscribed = false;
+    }
+}
+
+bool Camera::init(void)
+{
+    esp_err_t ret = observation_bus_init();
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Observation bus init failed: %s", esp_err_to_name(ret));
+        return false;
+    }
+
+    ret = observation_bus_subscribe(observationHandler, this);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Observation subscribe failed: %s", esp_err_to_name(ret));
+        return false;
+    }
+    _subscribed = true;
+    ESP_LOGI(TAG, "Observation viewer installed; camera ownership remains with the core service");
+    return true;
 }
 
 bool Camera::run(void)
 {
-    if (_camera_init_sem == NULL) {
-        _camera_init_sem = xSemaphoreCreateBinary();
-        assert(_camera_init_sem != NULL);
+    lv_obj_t *screen = lv_scr_act();
+    lv_obj_clear_flag(screen, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_bg_color(screen, lv_color_hex(0x101418), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(screen, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_pad_left(screen, 48, LV_PART_MAIN);
+    lv_obj_set_style_pad_right(screen, 48, LV_PART_MAIN);
+    lv_obj_set_style_pad_top(screen, 56, LV_PART_MAIN);
+    lv_obj_set_style_pad_bottom(screen, 48, LV_PART_MAIN);
+    lv_obj_set_style_pad_row(screen, 28, LV_PART_MAIN);
+    lv_obj_set_flex_flow(screen, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(screen, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START,
+                          LV_FLEX_ALIGN_START);
 
-        xTaskCreatePinnedToCore((TaskFunction_t)taskCameraInit, "Camera Init", 4096, this, 2, NULL, 0);
-        if (xSemaphoreTake(_camera_init_sem, pdMS_TO_TICKS(CAMERA_INIT_TASK_WAIT_MS)) != pdTRUE) {
-            ESP_LOGE(TAG, "Camera init timeout");
-            return false;
-        }
-        free(_camera_init_sem);
-        _camera_init_sem = NULL;
-    }
+    lv_obj_t *title = lv_label_create(screen);
+    lv_label_set_text(title, "Environment");
+    lv_obj_set_width(title, lv_pct(100));
+    lv_obj_set_style_text_color(title, lv_color_hex(0xF4F7FA), LV_PART_MAIN);
+    lv_obj_set_style_text_font(title, &lv_font_montserrat_24, LV_PART_MAIN);
 
-    ped_detect = get_pedestrian_detect();
-    assert(ped_detect != NULL);
-    
-    hum_detect = get_humanface_detect();
-    assert(hum_detect != NULL);
+    lv_obj_t *health_row = lv_obj_create(screen);
+    lv_obj_set_size(health_row, lv_pct(100), 72);
+    lv_obj_clear_flag(health_row, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_bg_opa(health_row, LV_OPA_TRANSP, LV_PART_MAIN);
+    lv_obj_set_style_border_width(health_row, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(health_row, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_column(health_row, 18, LV_PART_MAIN);
+    lv_obj_set_flex_flow(health_row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(health_row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
+                          LV_FLEX_ALIGN_CENTER);
 
-    xTaskCreatePinnedToCore((TaskFunction_t)camera_dectect_task, "Camera Detect", 1024 * 8, this, 5, &_detect_task_handle, 1);
+    _health_dot = lv_obj_create(health_row);
+    lv_obj_set_size(_health_dot, 24, 24);
+    lv_obj_set_style_radius(_health_dot, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+    lv_obj_set_style_border_width(_health_dot, 0, LV_PART_MAIN);
+    lv_obj_clear_flag(_health_dot, LV_OBJ_FLAG_SCROLLABLE);
 
-    xEventGroupSetBits(camera_event_group, CAMERA_EVENT_TASK_RUN);
-    xEventGroupClearBits(camera_event_group, CAMERA_EVENT_DELETE);
+    _health_label = lv_label_create(health_row);
+    lv_label_set_text(_health_label, "UNKNOWN");
+    lv_obj_set_style_text_color(_health_label, lv_color_hex(0xE6EBF0), LV_PART_MAIN);
+    lv_obj_set_style_text_font(_health_label, &lv_font_montserrat_24, LV_PART_MAIN);
 
-    // UI initialization
-    ui_camera_init();
+    _summary_label = lv_label_create(screen);
+    lv_obj_set_width(_summary_label, lv_pct(100));
+    lv_label_set_long_mode(_summary_label, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_color(_summary_label, lv_color_hex(0xFFFFFF), LV_PART_MAIN);
+    lv_obj_set_style_text_font(_summary_label, &lv_font_montserrat_24, LV_PART_MAIN);
 
-    // The following is the additional UI initialization
-    _img_album_buffer = (uint8_t *)heap_caps_aligned_alloc(128, _img_refresh_dsc.data_size, MALLOC_CAP_SPIRAM);
-    if (_img_album_buffer == NULL) {
-        ESP_LOGE(TAG, "Allocate memory for album buffer failed");
+    _direction_label = lv_label_create(screen);
+    lv_obj_set_width(_direction_label, lv_pct(100));
+    lv_label_set_long_mode(_direction_label, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_color(_direction_label, lv_color_hex(0xB9C3CC), LV_PART_MAIN);
+
+    _frame_label = lv_label_create(screen);
+    lv_obj_set_width(_frame_label, lv_pct(100));
+    lv_label_set_long_mode(_frame_label, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_color(_frame_label, lv_color_hex(0x89949E), LV_PART_MAIN);
+
+    _active = true;
+    _ui_timer = lv_timer_create(uiTimerCallback, 250, this);
+    if (_ui_timer == nullptr) {
+        ESP_LOGE(TAG, "Failed to create Camera viewer timer");
+        _active = false;
+        clearUiHandles();
         return false;
     }
-    lv_img_dsc_t img_dsc = {
-        .header = {
-            .cf = LV_IMG_CF_TRUE_COLOR,
-            .always_zero = 0,
-            .reserved = 0,
-            .w = _hor_res,
-            .h = _ver_res,
-        },
-        .data_size = _img_album_buf_bytes,
-        .data = (const uint8_t *)_img_album_buffer,
-    };
-    memcpy(&_img_album_dsc, &img_dsc, sizeof(lv_img_dsc_t));
-
-    lv_obj_refr_size(ui_PanelCameraShotAlbum);
-    lv_obj_clear_flag(ui_PanelCameraShotAlbum, LV_OBJ_FLAG_CLICKABLE);
-
-    _img_album = lv_imgbtn_create(ui_PanelCameraShotAlbum);
-    lv_obj_add_flag(_img_album, LV_OBJ_FLAG_EVENT_BUBBLE);
-    lv_obj_set_size(_img_album, 100, 100);
-    lv_obj_center(_img_album);
-    lv_obj_add_event_cb(_img_album, onScreenCameraShotAlbumClick, LV_EVENT_CLICKED, this);
-
-    img_dsc.header.w = _hor_res;
-    img_dsc.header.h = _ver_res;
-    img_dsc.data_size = _img_refresh_dsc.data_size;
-    memcpy(&_img_photo_dsc, &img_dsc, sizeof(lv_img_dsc_t));
-    memcpy(_img_album_buffer, _img_refresh_dsc.data, _img_refresh_dsc.data_size);
-    lv_obj_set_width(ui_ImageCameraPhotoImage, _hor_res);
-    lv_obj_set_height(ui_ImageCameraPhotoImage, _ver_res);
-    lv_img_set_src(ui_ImageCameraPhotoImage, &_img_photo_dsc);
-
-    lv_obj_add_event_cb(ui_ButtonCameraShotBtn, onScreenCameraShotBtnClick, LV_EVENT_CLICKED, this);
-
-    lv_obj_add_flag(ui_PanelCameraShotTitle, LV_OBJ_FLAG_HIDDEN);
-
-    lv_obj_t *mode_switch_btn = lv_btn_create(ui_ImageCameraShotImage);
-    lv_obj_set_style_bg_color(mode_switch_btn, lv_color_hex(0x808080), LV_PART_MAIN);
-    lv_obj_set_size(mode_switch_btn, 130, 50);
-    btn_label = lv_label_create(mode_switch_btn);
-    lv_obj_set_style_text_font(btn_label, &lv_font_montserrat_16, LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_label_set_text(btn_label, "  Normal \n   Detect");
-    lv_obj_set_style_text_color(btn_label, lv_color_hex(0xFFFFFF), LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_obj_align(mode_switch_btn, LV_ALIGN_TOP_RIGHT, -150, 0);
-    lv_obj_add_event_cb(mode_switch_btn, [](lv_event_t *e) {
-        Camera *camera = (Camera *)e->user_data;
-
-        if (xEventGroupGetBits(camera_event_group) & CAMERA_EVENT_PED_DETECT) {
-            xEventGroupClearBits(camera_event_group, CAMERA_EVENT_PED_DETECT);
-            xEventGroupSetBits(camera_event_group, CAMERA_EVENT_HUMAN_DETECT);
-            lv_label_set_text(btn_label, "    Face \n   Detect");
-
-            lv_obj_add_flag(ui_ButtonCameraShotBtn, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_add_flag(ui_PanelCameraShotControlBg, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_add_flag(camera->_img_album, LV_OBJ_FLAG_HIDDEN);
-            camera->_screen_index = SCREEN_CAMERA_AI;
-        } else if (xEventGroupGetBits(camera_event_group) & CAMERA_EVENT_HUMAN_DETECT) {
-            xEventGroupClearBits(camera_event_group, CAMERA_EVENT_HUMAN_DETECT);
-            lv_label_set_text(btn_label, "  Normal \n   Detect");
-
-            lv_obj_clear_flag(ui_ButtonCameraShotBtn, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_clear_flag(ui_PanelCameraShotControlBg, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_clear_flag(camera->_img_album, LV_OBJ_FLAG_HIDDEN);
-            camera->_screen_index = SCREEN_CAMERA_SHOT;
-        } else {
-            xEventGroupSetBits(camera_event_group, CAMERA_EVENT_PED_DETECT);
-            lv_label_set_text(btn_label, "Pedestrian \n   Detect");
-
-            lv_obj_add_flag(ui_ButtonCameraShotBtn, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_add_flag(ui_PanelCameraShotControlBg, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_add_flag(camera->_img_album, LV_OBJ_FLAG_HIDDEN);
-            camera->_screen_index = SCREEN_CAMERA_AI;
-        }
-
-    }, LV_EVENT_CLICKED, this);
-
+    renderState();
     return true;
 }
 
 bool Camera::pause(void)
 {
-    xEventGroupClearBits(camera_event_group, CAMERA_EVENT_TASK_RUN);
-    
+    _active = false;
+    if (_ui_timer != nullptr) {
+        lv_timer_pause(_ui_timer);
+    }
     return true;
 }
 
 bool Camera::resume(void)
 {
-    xEventGroupSetBits(camera_event_group, CAMERA_EVENT_TASK_RUN);
-
+    _active = true;
+    if (_ui_timer != nullptr) {
+        lv_timer_resume(_ui_timer);
+    }
+    renderState();
     return true;
 }
 
 bool Camera::back(void)
 {
-    notifyCoreClosed();
-
-    return true;
+    return notifyCoreClosed();
 }
 
 bool Camera::close(void)
 {
-    xEventGroupSetBits(camera_event_group, CAMERA_EVENT_TASK_RUN);
-    xEventGroupSetBits(camera_event_group, CAMERA_EVENT_DELETE);
-    xEventGroupClearBits(camera_event_group, CAMERA_EVENT_PED_DETECT);
-    xEventGroupClearBits(camera_event_group, CAMERA_EVENT_HUMAN_DETECT);
-    
-    app_video_stream_task_stop(_camera_ctlr_handle);
-    app_video_stream_wait_stop();
-
-    if (_img_album_buffer) {
-        heap_caps_free(_img_album_buffer);
-        _img_album_buffer = NULL;
+    _active = false;
+    if (_ui_timer != nullptr) {
+        lv_timer_pause(_ui_timer);
     }
-
+    clearUiHandles();
     return true;
 }
 
-bool Camera::init(void)
+void Camera::observationHandler(const observation_t *observation, void *user_ctx)
 {
-    camera_event_group = xEventGroupCreate();
-    xEventGroupClearBits(camera_event_group, CAMERA_EVENT_TASK_RUN);
-    xEventGroupClearBits(camera_event_group, CAMERA_EVENT_DELETE);
-    xEventGroupClearBits(camera_event_group, CAMERA_EVENT_PED_DETECT);
-    xEventGroupClearBits(camera_event_group, CAMERA_EVENT_HUMAN_DETECT);
-
-    i2c_master_bus_handle_t i2c_bus_handle = bsp_i2c_get_handle();
-    esp_err_t ret = app_video_main(i2c_bus_handle);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "video main init failed with error 0x%x", ret);
-    }
-
-    // Open the video device
-    _camera_ctlr_handle = app_video_open(EXAMPLE_CAM_DEV_PATH, APP_VIDEO_FMT_RGB565);
-    if (_camera_ctlr_handle < 0) {
-        ESP_LOGE(TAG, "video cam open failed");
-
-        if (ESP_OK == i2c_master_probe(i2c_bus_handle, ESP_LCD_TOUCH_IO_I2C_GT911_ADDRESS, 100) || ESP_OK == i2c_master_probe(i2c_bus_handle, ESP_LCD_TOUCH_IO_I2C_GT911_ADDRESS_BACKUP, 100)) {
-            ESP_LOGI(TAG, "gt911 touch found");
-        } else {
-            ESP_LOGE(TAG, "Touch not found");
-        }
-    }
-
-    ESP_ERROR_CHECK(esp_cache_get_alignment(MALLOC_CAP_SPIRAM, &data_cache_line_size));
-    for (int i = 0; i < EXAMPLE_CAM_BUF_NUM; i++) {
-        _cam_buffer[i] = (uint8_t *)heap_caps_aligned_alloc(data_cache_line_size, _hor_res * _ver_res * BSP_LCD_BITS_PER_PIXEL / 8, MALLOC_CAP_SPIRAM);
-        _cam_buffer_size[i] = _hor_res * _ver_res * BSP_LCD_BITS_PER_PIXEL / 8;
-    }
-
-    // Register the video frame operation callback
-    ESP_ERROR_CHECK(app_video_register_frame_operation_cb(camera_video_frame_operation));
-
-    lv_img_dsc_t img_dsc = {
-        .header = {
-            .cf = LV_IMG_CF_TRUE_COLOR,
-            .always_zero = 0,
-            .reserved = 0,
-            .w = _hor_res,
-            .h = _ver_res,
-        },
-        .data_size = _cam_buffer_size[0],
-        .data = (const uint8_t *)_cam_buffer[0],
-    };
-
-    memcpy(&_img_refresh_dsc, &img_dsc, sizeof(lv_img_dsc_t));
-
-    size_t detect_buf_size = ALIGN_UP_BY(_hor_res * _ver_res * BSP_LCD_BITS_PER_PIXEL / 8, data_cache_line_size);
-
-    ppa_client_config_t srm_config =  {
-        .oper_type = PPA_OPERATION_SRM,
-    };
-    ESP_ERROR_CHECK(ppa_register_client(&srm_config, &ppa_client_srm_handle));
-
-    ppa_event_callbacks_t cbs = {
-        .on_trans_done = ppa_trans_done_cb,
-    };
-    ppa_client_register_event_callbacks(ppa_client_srm_handle, &cbs);
-
-    camera_pipeline_cfg_t PPA_feed_cfg = {
-        .elem_num = 4,
-        .elements = NULL,
-        .align_size = 1,
-        .caps = MALLOC_CAP_SPIRAM,
-        .buffer_size = detect_buf_size,
-    };
-
-    camera_element_pipeline_new(&PPA_feed_cfg, &feed_pipeline);
-
-    camera_pipeline_cfg_t detect_feed_cfg = {
-        .elem_num = 4,
-        .elements = NULL,
-        .align_size = 1,
-        .caps = MALLOC_CAP_SPIRAM,
-        .buffer_size = 20 * sizeof(int),
-    };
-    camera_element_pipeline_new(&detect_feed_cfg, &detect_pipeline);
-
-    return true;
-}
-
-void Camera::taskCameraInit(Camera *app)
-{
-    ESP_ERROR_CHECK(app_video_set_bufs(app->_camera_ctlr_handle, EXAMPLE_CAM_BUF_NUM, (const void **)app->_cam_buffer));
-
-    ESP_LOGI(TAG, "Start camera stream task");
-    ESP_ERROR_CHECK(app_video_stream_task_start(app->_camera_ctlr_handle, 0));
-
-    xSemaphoreGive(app->_camera_init_sem);
-
-    vTaskDelete(NULL);
-}
-
-void Camera::onScreenCameraShotAlbumClick(lv_event_t *e)
-{
-    lv_obj_invalidate(ui_ImageCameraPhotoImage);
-}
-
-void Camera::onScreenCameraShotBtnClick(lv_event_t *e)
-{
-    Camera *camera = (Camera *)e->user_data;
-
-    if (camera == NULL) {
+    if (observation == nullptr || user_ctx == nullptr ||
+        observation->source != OBSERVATION_SOURCE_VISION) {
         return;
     }
 
-    lv_obj_add_flag(camera->_img_album, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_flag(ui_PanelCameraShotAlbum, LV_OBJ_FLAG_CLICKABLE);
-    lv_img_set_src(camera->_img_album, &camera->_img_album_dsc);
-
-    xEventGroupClearBits(camera_event_group, CAMERA_EVENT_TASK_RUN);
-    memcpy(camera->_img_album_buffer, camera->_img_refresh_dsc.data,
-           camera->_img_refresh_dsc.data_size);
-    xEventGroupSetBits(camera_event_group, CAMERA_EVENT_TASK_RUN);
+    Camera *app = static_cast<Camera *>(user_ctx);
+    portENTER_CRITICAL(&app->_state_lock);
+    app->_vision_state.observation = *observation;
+    app->_vision_state.received = true;
+    portEXIT_CRITICAL(&app->_state_lock);
 }
 
-static bool ppa_trans_done_cb(ppa_client_handle_t ppa_client, ppa_event_data_t *event_data, void *user_data)
+void Camera::uiTimerCallback(lv_timer_t *timer)
 {
-    BaseType_t xHigherPriorityTaskWoken = pdFALSE;
-
-    camera_pipeline_buffer_element *p = (camera_pipeline_buffer_element *)user_data;
-    camera_pipeline_done_element(feed_pipeline, p);
-
-    return (xHigherPriorityTaskWoken == pdTRUE);
-}
-
-#if FPS_PRINT
-typedef struct {
-    int64_t start;
-    int64_t acc;
-    char str1[15];
-    char str2[15];
-} PerfCounter;
-static PerfCounter perf_counters[1] = {0};
-
-static void perfmon_start(int ctr, const char *fmt1, const char *fmt2, ...)
-{
-    va_list args;
-    va_start(args, fmt2);
-    vsnprintf(perf_counters[ctr].str1, sizeof(perf_counters[ctr].str1), fmt1, args);
-    vsnprintf(perf_counters[ctr].str2, sizeof(perf_counters[ctr].str2), fmt2, args);
-    va_end(args);
-
-    perf_counters[ctr].start = esp_timer_get_time();
-}
-
-static void perfmon_end(int ctr, int count)
-{
-    int64_t time_diff = esp_timer_get_time() - perf_counters[ctr].start;
-    float time_in_sec = (float)time_diff / 1000000;
-    float frequency = count / time_in_sec;
-
-    printf("Perf ctr[%d], [%15s][%15s]: %.2f FPS (%.2f ms per operation)\n",
-           ctr, perf_counters[ctr].str1, perf_counters[ctr].str2, frequency, time_in_sec * 1000 / count);
-}
-#endif
-
-void Camera::camera_dectect_task(Camera *app)
-{
-    int res = 0;
-    while (1) {
-        xEventGroupWaitBits(camera_event_group, CAMERA_EVENT_TASK_RUN, pdFALSE, pdTRUE, portMAX_DELAY);
-        
-        if (xEventGroupGetBits(camera_event_group) & (CAMERA_EVENT_PED_DETECT | CAMERA_EVENT_HUMAN_DETECT)) {
-            camera_pipeline_buffer_element *p = camera_pipeline_recv_element(feed_pipeline, portMAX_DELAY);
-            if (p) {
-                if (xEventGroupGetBits(camera_event_group) & CAMERA_EVENT_PED_DETECT) {
-                    detect_results = app_pedestrian_detect((uint16_t *)p->buffer, app->_hor_res, app->_ver_res);
-                }  else {
-                    detect_results = app_humanface_detect((uint16_t *)p->buffer, app->_hor_res, app->_ver_res);
-                }
-
-                camera_pipeline_queue_element_index(feed_pipeline, p->index);
-
-                camera_pipeline_buffer_element *element = camera_pipeline_get_queued_element(detect_pipeline);
-                if (element) {
-                    element->detect_results = &detect_results;
-
-                    camera_pipeline_done_element(detect_pipeline, element);
-                }
-            }
-            vTaskDelay(pdMS_TO_TICKS(5));
-        } else {
-            vTaskDelay(pdMS_TO_TICKS(50));
-        }
-
-        if (xEventGroupGetBits(camera_event_group) & CAMERA_EVENT_DELETE) {
-            delete_pedestrian_detect();
-            delete_humanface_detect();
-
-            ESP_LOGI(TAG, "Camera detect task exit");
-            vTaskDelete(NULL);
-        }
+    Camera *app = static_cast<Camera *>(timer->user_data);
+    if (app != nullptr && app->_active) {
+        app->renderState();
     }
 }
 
-static void camera_video_frame_operation(uint8_t *camera_buf, uint8_t camera_buf_index, 
-                                       uint32_t camera_buf_hes, uint32_t camera_buf_ves, 
-                                       size_t camera_buf_len)
+void Camera::renderState(void)
 {
-    // Wait for task run event
-    xEventGroupWaitBits(camera_event_group, CAMERA_EVENT_TASK_RUN, pdFALSE, pdTRUE, portMAX_DELAY);
-
-    // Check if AI detection is needed
-    EventBits_t current_bits = xEventGroupGetBits(camera_event_group);
-    bool is_detect_mode = current_bits & (CAMERA_EVENT_PED_DETECT | CAMERA_EVENT_HUMAN_DETECT);
-    
-    if (is_detect_mode) {
-        // Process input frame
-        camera_pipeline_buffer_element *input_element = camera_pipeline_get_queued_element(feed_pipeline);
-        if (input_element) {
-            input_element->buffer = reinterpret_cast<uint16_t*>(camera_buf);
-            camera_pipeline_done_element(feed_pipeline, input_element);
-        }
-
-        // Get detection results
-        camera_pipeline_buffer_element *detect_element = camera_pipeline_recv_element(detect_pipeline, 0);
-        if (detect_element) {
-            // Process detection results
-            detect_keypoints.clear();
-            detect_bound.clear();
-            
-            for (const auto& res : *(detect_element->detect_results)) {
-                const auto& box = res.box;
-                // Check if bounding box is valid
-                if (box.size() >= 4 && std::any_of(box.begin(), box.end(), [](int v) { return v != 0; })) {
-                    detect_bound.push_back(box);
-
-                    // Process keypoints only in face detection mode
-                    if ((current_bits & CAMERA_EVENT_HUMAN_DETECT) && 
-                        res.keypoint.size() >= 10 && 
-                        std::any_of(res.keypoint.begin(), res.keypoint.end(), [](int v) { return v != 0; })) {
-                        detect_keypoints.push_back(res.keypoint);
-                    }
-                }
-            }
-
-            camera_pipeline_queue_element_index(detect_pipeline, detect_element->index);
-        }
-
-        // Draw detection results
-        uint16_t *rgb_buf = reinterpret_cast<uint16_t*>(camera_buf);
-        for (size_t i = 0; i < detect_bound.size(); i++) {
-            const auto& bound = detect_bound[i];
-            // Check if current bounding box is valid
-            if (bound.size() >= 4 && std::any_of(bound.begin(), bound.end(), [](int v) { return v != 0; })) {
-                // Draw bounding box
-                draw_rectangle_rgb(rgb_buf, camera_buf_hes, camera_buf_ves,
-                                 bound[0], bound[1], bound[2], bound[3],
-                                 0, 0, 255, 0, 0, 3);
-
-                // Draw keypoints in face detection mode
-                if ((current_bits & CAMERA_EVENT_HUMAN_DETECT) && 
-                    i < detect_keypoints.size() && 
-                    detect_keypoints[i].size() >= 10) {
-                    draw_green_points(rgb_buf, detect_keypoints[i]);
-                }
-            }
-        }
+    if (!_active || _health_dot == nullptr || _health_label == nullptr ||
+        _summary_label == nullptr || _direction_label == nullptr || _frame_label == nullptr) {
+        return;
     }
 
-    // Update display if not in delete state
-    if (!(current_bits & CAMERA_EVENT_DELETE) && bsp_display_lock(100)) {
-        if (ui_ImageCameraShotImage) {
-            lv_canvas_set_buffer(ui_ImageCameraShotImage, camera_buf, 
-                               camera_buf_hes, camera_buf_ves, 
-                               LV_IMG_CF_TRUE_COLOR);
-        }
-        lv_refr_now(NULL);
-        bsp_display_unlock();
+    VisionViewState snapshot = {};
+    portENTER_CRITICAL(&_state_lock);
+    snapshot = _vision_state;
+    portEXIT_CRITICAL(&_state_lock);
+
+    if (!snapshot.received) {
+        lv_obj_set_style_bg_color(_health_dot, health_color(OBSERVATION_HEALTH_UNKNOWN),
+                                  LV_PART_MAIN);
+        lv_label_set_text(_health_label, "UNKNOWN");
+        lv_label_set_text(_summary_label, "Waiting for vision status");
+        lv_label_set_text(_direction_label, "Left --   Ahead --   Right --");
+        lv_label_set_text(_frame_label, "No observation received");
+        return;
     }
 
-#if FPS_PRINT
-    static int count = 0;
-    if (count % 10 == 0) {
-        perfmon_start(0, "PFS", "camera");
-    } else if (count % 10 == 9) {
-        perfmon_end(0, 10);
+    const observation_t *observation = &snapshot.observation;
+    lv_obj_set_style_bg_color(_health_dot, health_color(observation->health), LV_PART_MAIN);
+    lv_label_set_text(_health_label, health_name(observation->health));
+
+    const bool has_targets = observation->kind == OBSERVATION_KIND_UPDATE &&
+                             observation->data.vision.count > 0 &&
+                             observation->health != OBSERVATION_HEALTH_UNAVAILABLE &&
+                             observation->health != OBSERVATION_HEALTH_STALE;
+    char text[128];
+    if (has_targets) {
+        snprintf(text, sizeof(text), "%s targets: %u",
+                 object_name(observation->data.vision.object),
+                 (unsigned)observation->data.vision.count);
+        lv_label_set_text(_summary_label, text);
+        snprintf(text, sizeof(text), "Left %u   Ahead %u   Right %u",
+                 (unsigned)observation->data.vision.left_count,
+                 (unsigned)observation->data.vision.center_count,
+                 (unsigned)observation->data.vision.right_count);
+        lv_label_set_text(_direction_label, text);
+    } else {
+        lv_label_set_text(_summary_label, "No active target");
+        lv_label_set_text(_direction_label, "Left 0   Ahead 0   Right 0");
     }
-    count++;
-#endif
+
+    uint64_t age_ms = 0;
+    const int64_t now_us = esp_timer_get_time();
+    if (observation->timestamp_us > 0 && now_us > observation->timestamp_us) {
+        age_ms = (uint64_t)(now_us - observation->timestamp_us) / 1000;
+    }
+    if (observation->kind == OBSERVATION_KIND_UPDATE) {
+        snprintf(text, sizeof(text), "Frame %u x %u   Age %" PRIu64 " ms",
+                 (unsigned)observation->data.vision.frame_width,
+                 (unsigned)observation->data.vision.frame_height,
+                 age_ms);
+    } else {
+        snprintf(text, sizeof(text), "Observation %u   Age %" PRIu64 " ms",
+                 (unsigned)observation->sequence,
+                 age_ms);
+    }
+    lv_label_set_text(_frame_label, text);
+}
+
+void Camera::clearUiHandles(void)
+{
+    if (_ui_timer != nullptr) {
+        lv_timer_del(_ui_timer);
+    }
+    _ui_timer = nullptr;
+    _health_dot = nullptr;
+    _health_label = nullptr;
+    _summary_label = nullptr;
+    _direction_label = nullptr;
+    _frame_label = nullptr;
 }

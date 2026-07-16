@@ -71,11 +71,19 @@ menu "Cloud Vision"
 
     config CLOUD_VISION_ENABLE_PROACTIVE_SCAN
         bool "Enable proactive street scan"
-        default y
+        default n
         depends on CLOUD_VISION_ENABLE
         help
             Periodically ask the vision model to summarize the current scene
             without a user question. This gives the user a street-scanning feel.
+
+    config CLOUD_VISION_PROACTIVE_UPLOAD_CONSENT
+        bool "User consented to proactive camera uploads"
+        default n
+        depends on CLOUD_VISION_ENABLE_PROACTIVE_SCAN
+        help
+            This is an explicit privacy consent, not an API credential. Leave it
+            disabled unless the user has agreed to periodic environment-image uploads.
 
     config CLOUD_VISION_PROACTIVE_SCAN_INTERVAL_MS
         int "Proactive street scan interval in milliseconds"

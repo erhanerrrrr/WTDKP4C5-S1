@@ -1,19 +1,22 @@
-# WTDKP4C5-S1-1V1 Example Project
+# Hear the Colors of the World
 
 [中文版本](./README_CN.md)
 
 ## Project Overview
 
-This is a sample project based on the WT99P4C5_S1 development board, featuring a smartphone-like user interface built with the ESP-Brookesia UI framework. The project integrates various application functions including camera, games, calculator, and supports computer vision features such as face detection and pedestrian detection.
+This ESP32-P4 firmware turns the WTDKP4C5-S1-1V1 board into a headless handheld travel assistant for blind and low-vision users. The product build prioritizes camera capture, the Pico pedestrian detector, TinyF distance sensing, and preemptible local audio alerts. Wi-Fi and cloud ASR/LLM/vision/TTS remain available after board-resource validation and user configuration. LCD, touch, LVGL, Brookesia, and demo applications are excluded from the product dependency closure.
 
 ## Key Features
 
-- 🎯 **Smartphone-style UI Interface** - Built on ESP-Brookesia framework
-- 📱 **Multiple Applications** - Calculator, music player, video player, 2048 game, camera app
-- 🤖 **AI Vision Features** - Face detection and pedestrian detection
-- 🖥️ **High-definition Display** - Supports MIPI DSI interface display
-- 🌐 **Network Connectivity** - WiFi and Ethernet support
-- 📷 **Camera Support** - 1280x960 resolution camera
+- **Local safety path** - The assistive camera service, Pico pedestrian detection, TinyF, and critical audio alerts do not wait for Wi-Fi or a display.
+- **Headless camera owner** - CSI capture, local inference, observations, and cloud snapshots run without a display service.
+- **Bounded scheduling** - Frames, observations, speech requests, and cloud jobs have finite queues, TTLs, and cancellation.
+- **Preemptible audio** - A critical distance event interrupts ordinary TTS and recording to play a local alert.
+- **Private by default** - Proactive environmental audio/image upload is disabled unless separately enabled and consented.
+- **Runtime metrics** - Internal/PSRAM fragmentation, camera, inference, distance, audio, microphone, and task-stack metrics are reported.
+- **No display dependency** - The product build does not compile or link the LCD BSP, LVGL, Brookesia, or UI apps.
+
+See the [refactor plan](./docs/refactor_plan.md) and [implementation and validation record](./docs/refactor_implementation.md).
 
 ## Environment Setup
 
@@ -23,7 +26,6 @@ This is a sample project based on the WT99P4C5_S1 development board, featuring a
 
 ![WTDKP4C5-S1-1V1](./docs/WTDKP4C5-S1-1V1.png#pic_center)
 
-- **Display**: MIPI DSI interface display (ek79007)
 - **Camera**: OV5647
 
 ### Software Environment Setup
@@ -75,6 +77,8 @@ idf.py monitor
 
 - ESP32P4 itself does not support WiFi, so using WiFi requires an additional coprocessor that supports WiFi/BLE
 - The current development board is equipped with ESP32C5, using SDIO communication
+- The module-internal P4/C5 pinout and matching C5 firmware must be verified before enabling `BOARD_RESOURCES_C5_PINOUT_CONFIRMED`; an unverified or conflicting transport is blocked without stopping local assistive services
+- After hardware verification, copy the non-sensitive `transport_signature` reported at startup into `BOARD_RESOURCES_C5_PINOUT_SIGNATURE`. A later transport, controller, or GPIO change invalidates the confirmation automatically
 
 ### Usage
 
@@ -85,11 +89,6 @@ Open menuconfig and enter the corresponding configuration options, configure ESP
 ```bash
 (Top) → Component config → Wi-Fi Remote → choose slave target
 ```
-And you need to enable the LV_USE_FREETYPE macro in menuconfig
-```bash
-(Top) → Component config → LVGL configuration → 3rd Party Libraries
-```
-
 >[!NOTE] Note the pin configuration
 
 #### Clone ESP32C5 Project
@@ -126,7 +125,7 @@ phone_wtdkp4c5_s1_board/
 ├── components/                     # Custom components
 │   ├── apps/                       # Application components
 │   │   ├── calculator/             # Calculator application
-│   │   ├── camera/                 # Camera application
+│   │   ├── camera/                 # Vision observation viewer (optional UI)
 │   │   ├── game_2048/              # 2048 game
 │   │   ├── setting/                # Settings application
 │   ├── human_face_detect/          # Face detection component
@@ -145,7 +144,7 @@ phone_wtdkp4c5_s1_board/
 
 #### 2. Applications (`components/apps/`)
 - **calculator/**: Calculator application supporting basic arithmetic operations
-- **camera/**: Camera application supporting photo capture and video preview
+- **camera/**: Optional observation viewer for vision health, target counts, direction, and frame age; it does not own CSI capture or detector memory
 - **game_2048/**: Classic 2048 number game
 - **music_player/**: Music player supporting MP3 format
 - **setting/**: System settings application
@@ -481,7 +480,7 @@ I (11519) RPC_WRAP: ESP Event: Station mode: Connected
 I (11566) RPC_WRAP: sta mac address is [d0:cf:13:e0:f5:ec]
 I (11566) esp_wifi_remote: esp_wifi_internal_reg_rxcb: sta: 0x481694f2
 --- 0x481694f2: wifi_sta_receive at /home/qmsd/esp/esp5.5/esp-idf/components/esp_wifi/src/wifi_netif.c:39
-I (11567) EUI_Setting: connected to ap SSID:, password:.
+I (11567) EUI_Setting: Wi-Fi connection requested: SSID=SET password=SET
 I (12441) sntp: Time is not set yet. Connecting to WiFi and getting time over NTP.
 I (12441) sntp: Initializing SNTP
 I (12441) sntp: Waiting for system time to be set... (1/10)

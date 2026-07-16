@@ -1,23 +1,33 @@
 menu "Video Configuration"
 
     config EXAMPLE_HEADLESS_MODE
-        bool "Run without LCD display"
+        bool
         default y
         help
-            Skip MIPI DSI, LVGL, backlight, and Brookesia display startup. Use
-            this when the LCD panel is removed and the board should run camera,
-            TinyF, speech, and cloud services without a screen.
+            Product builds are headless. Camera, TinyF, speech, voice input,
+            Wi-Fi, and cloud services remain independent of LCD/UI code.
+
+    config EXAMPLE_ENABLE_SERIAL_TEST_CONSOLE
+        bool "Enable serial diagnostic command console"
+        default y
+        help
+            Start the stdin diagnostic task that accepts test commands for
+            microphone, cloud, vision, and speech bring-up. Keep this disabled
+            only after another explicit microphone trigger (for example a
+            verified hardware button) is available.
 
     config EXAMPLE_DISPLAY_TEST_ONLY
         bool "Run display-only test screen"
         default y
-        depends on !EXAMPLE_HEADLESS_MODE
+        depends on !EXAMPLE_HEADLESS_MODE && !EXAMPLE_CAMERA_STREAM_TEST
         help
-            Show a simple LVGL test screen without requiring touch, Wi-Fi, or camera.
+            Show a simple LVGL diagnostic while core assistive services continue.
+            Disable an individual service explicitly only for isolated bench tests.
 
     config EXAMPLE_ENABLE_TOUCH
         bool "Enable LCD touch input"
         default n
+        depends on !EXAMPLE_HEADLESS_MODE && !EXAMPLE_CAMERA_STREAM_TEST
         help
             Keep this disabled while bringing up third-party panels. The app can still
             scan the I2C bus to identify the touch controller address.
@@ -25,63 +35,57 @@ menu "Video Configuration"
     config EXAMPLE_ENABLE_SETTINGS_APP
         bool "Enable Settings app"
         default n
-        depends on !EXAMPLE_HEADLESS_MODE
+        depends on !EXAMPLE_HEADLESS_MODE && !EXAMPLE_CAMERA_STREAM_TEST && !EXAMPLE_DISPLAY_TEST_ONLY
         help
             Enable this only after ESP-Hosted Wi-Fi remote is configured and stable.
 
     config EXAMPLE_ENABLE_CAMERA_APP
-        bool "Enable Camera app"
+        bool "Enable Camera observation viewer"
         default n
-        depends on !EXAMPLE_HEADLESS_MODE
+        depends on !EXAMPLE_HEADLESS_MODE && !EXAMPLE_CAMERA_STREAM_TEST && !EXAMPLE_DISPLAY_TEST_ONLY && EXAMPLE_ENABLE_ASSISTIVE_CAMERA_SERVICE
         help
-            Enable this only after a supported MIPI CSI camera sensor is configured.
+            Show health, target counts, and direction from the shared observation
+            bus. This UI does not initialize CSI, allocate frame buffers, or own
+            detector lifetime. Local camera and Pico services continue independently.
 
-    config EXAMPLE_BOOT_START_CAMERA_APP
-        bool "Start Camera app automatically after boot"
-        default y
-        depends on EXAMPLE_ENABLE_CAMERA_APP && !EXAMPLE_DISPLAY_TEST_ONLY
+    config EXAMPLE_ENABLE_DEMO_APPS
+        bool "Enable Calculator and 2048 demo apps"
+        default n
+        depends on !EXAMPLE_HEADLESS_MODE && !EXAMPLE_CAMERA_STREAM_TEST && !EXAMPLE_DISPLAY_TEST_ONLY
         help
-            Launch the Camera app through the Brookesia app event path after the
-            phone shell is initialized.
-
-    choice EXAMPLE_CAMERA_BOOT_DETECT_MODE
-        prompt "Camera detection mode after app start"
-        default EXAMPLE_CAMERA_BOOT_DETECT_PEDESTRIAN
-        depends on EXAMPLE_ENABLE_CAMERA_APP
-        help
-            Select the AI detection mode that should be enabled when the Camera
-            app starts.
-
-        config EXAMPLE_CAMERA_BOOT_DETECT_NORMAL
-            bool "Normal preview"
-
-        config EXAMPLE_CAMERA_BOOT_DETECT_PEDESTRIAN
-            bool "Pedestrian detection"
-
-        config EXAMPLE_CAMERA_BOOT_DETECT_FACE
-            bool "Face detection"
-    endchoice
+            These showcase apps are unrelated to the assistive safety path and
+            consume flash and UI memory. Keep them disabled in product builds.
 
     config EXAMPLE_CAMERA_I2C_DETECT
         bool "Probe IMX219 camera over I2C"
         default n
+        depends on EXAMPLE_ENABLE_MIPI_CSI_CAM_SENSOR
         help
             Scan the camera SCCB/I2C bus and read the IMX219 model ID registers
             without enabling the full camera application.
 
     config EXAMPLE_ENABLE_MIPI_CSI_CAM_SENSOR
         bool "Enable MIPI CSI Camera Sensor"
-        default y if EXAMPLE_ENABLE_CAMERA_APP
         default n
         depends on SOC_MIPI_CSI_SUPPORTED
 
-    config EXAMPLE_CAMERA_STREAM_TEST
-        bool "Open MIPI CSI camera and capture test frames"
-        default n
+    config EXAMPLE_ENABLE_ASSISTIVE_CAMERA_SERVICE
+        bool "Run the assistive camera and local perception service"
+        default y if EXAMPLE_ENABLE_MIPI_CSI_CAM_SENSOR
         depends on EXAMPLE_ENABLE_MIPI_CSI_CAM_SENSOR
         help
-            Initialize esp_video, open the MIPI CSI V4L2 device, and log captured
-            RAW frame statistics without enabling the Brookesia camera app.
+            Own CSI capture and Pico perception independently from LCD and UI
+            modes. Disable only for an explicit hardware diagnostic that does
+            not require the core assistive camera function.
+
+    config EXAMPLE_CAMERA_STREAM_TEST
+        bool "Show direct LCD preview from the assistive camera service"
+        default n
+        depends on !EXAMPLE_HEADLESS_MODE && EXAMPLE_ENABLE_ASSISTIVE_CAMERA_SERVICE
+        help
+            Use a low-rate direct LCD preview for camera bring-up. Capture and
+            local perception continue without this option; Brookesia UI modes
+            should leave it disabled and consume observations instead.
 
     if EXAMPLE_ENABLE_MIPI_CSI_CAM_SENSOR
         config EXAMPLE_MIPI_CSI_SCCB_I2C_PORT
@@ -92,12 +96,12 @@ menu "Video Configuration"
         config EXAMPLE_MIPI_CSI_SCCB_I2C_SCL_PIN
             int "MIPI CSI SCCB I2C SCL Pin"
             default 8
-            range -1 56
+            range -1 54
 
         config EXAMPLE_MIPI_CSI_SCCB_I2C_SDA_PIN
             int "MIPI CSI SCCB I2C SDA Pin"
             default 7
-            range -1 56
+            range -1 54
 
         config EXAMPLE_MIPI_CSI_SCCB_I2C_FREQ
             int "MIPI CSI SCCB I2C Frequency"
@@ -110,17 +114,17 @@ menu "Video Configuration"
         config EXAMPLE_MIPI_CSI_CAM_SENSOR_RESET_PIN
             int "MIPI CSI Camera Sensor Reset Pin"
             default -1
-            range -1 56
+            range -1 54
 
         config EXAMPLE_MIPI_CSI_CAM_SENSOR_PWDN_PIN
             int "MIPI CSI Camera Sensor Power Down Pin"
             default -1
-            range -1 56
+            range -1 54
 
         config EXAMPLE_MIPI_CSI_CAM_SENSOR_XCLK_PIN
             int "MIPI CSI Camera Sensor XCLK Pin"
             default 20
-            range -1 56
+            range -1 54
             help
                 IMX219 modules need an external clock before MIPI streaming. The
                 WTDKP4C5-S1 camera connector routes this signal to GPIO20.
@@ -140,9 +144,10 @@ menu "Video Configuration"
         config EXAMPLE_WIFI_AUTO_CONNECT
             bool "Connect Wi-Fi automatically after boot"
             default y
-            depends on EXAMPLE_ENABLE_SETTINGS_APP || EXAMPLE_HEADLESS_MODE
             help
-                Use the SSID and password configured below to connect at boot.
+                Connectivity is a product service and is independent of the
+                LCD, camera preview, and Settings app. Use the SSID and password
+                configured below to connect at boot.
                 Keep the default empty strings in version control and set real
                 credentials only in local sdkconfig or menuconfig.
 

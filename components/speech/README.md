@@ -44,6 +44,34 @@ Default modes:
 This keeps dangerous events short and interruptible while leaving richer
 descriptions to the host/cloud TTS path.
 
+## Observation lifetime
+
+Vision and distance producers keep the existing `speech_semantics_submit_*`
+API, but submissions are copied into the bounded `observation_bus`. One owner
+task updates semantic state. Distance observations expire after 300 ms and
+vision observations after 2 seconds unless the producer supplies a shorter
+TTL. Explicit sensor clears and automatic expiry both remove the corresponding
+hazard state.
+
+The distance hazard state uses a single threshold definition in
+`speech_semantics.c`. Entering a zone, changing zones, leaving the hysteresis
+range, and losing fresh sensor data are distinct transitions. Critical
+distance alerts always use the embedded obstacle WAV and never submit an HTTP
+TTS request.
+
+## Audio arbitration
+
+Use `speech_player_submit_sample()` for requests that need an explicit
+priority, TTL, deduplication key, request ID, or completion callback. The queue
+is bounded. `speech_player_play_sample_async()` and
+`speech_player_play_sample_priority_async()` remain compatibility wrappers.
+
+Cloud audio registers a non-blocking callback with
+`speech_player_register_preempt_handler()`. A critical local request cancels a
+lower-priority WAV at the next I2S write boundary, removes lower-priority queued
+samples, then asks the cloud audio owner to cancel recording and TTS work.
+`speech_player_stop()` cancels all current and queued player requests.
+
 ## Board-side cloud TTS
 
 The `cloud_audio` component can subscribe to `tts_request` events and play the

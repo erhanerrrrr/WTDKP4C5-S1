@@ -24,6 +24,34 @@ menu "Voice Input"
         default 16
         range 16 32
 
+    choice VOICE_INPUT_I2S_SLOT
+        prompt "Microphone I2S slot"
+        default VOICE_INPUT_I2S_SLOT_AUTO
+        depends on VOICE_INPUT_BACKEND_I2S
+        help
+            Select AUTO when the microphone L/R strap is not known. The input
+            service measures both slots during its first reads and keeps the
+            stronger one. Use LEFT or RIGHT for a verified board connection.
+
+        config VOICE_INPUT_I2S_SLOT_AUTO
+            bool "Auto-detect left or right"
+
+        config VOICE_INPUT_I2S_SLOT_LEFT
+            bool "Left slot"
+
+        config VOICE_INPUT_I2S_SLOT_RIGHT
+            bool "Right slot"
+    endchoice
+
+    config VOICE_INPUT_CONVERSION_FRAMES
+        int "Persistent stereo conversion buffer frames"
+        default 512
+        range 128 2048
+        depends on VOICE_INPUT_BACKEND_I2S
+        help
+            Number of stereo frames converted per I2S read. This buffer is
+            allocated once at initialization instead of in the audio hot loop.
+
     config VOICE_INPUT_I2S_PORT
         int "I2S peripheral index"
         default 0

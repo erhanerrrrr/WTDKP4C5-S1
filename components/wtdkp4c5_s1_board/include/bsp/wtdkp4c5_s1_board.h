@@ -18,6 +18,7 @@
 #include "driver/sdspi_host.h"
 #include "esp_vfs_fat.h"
 #include "driver/i2s_std.h"
+#include "board_resource_pins.h"
 #include "bsp/config.h"
 #include "bsp/display.h"
 #include "esp_codec_dev.h"
@@ -66,8 +67,8 @@
  *  @brief I2C BSP API
  *  @{
  */
-#define BSP_I2C_SCL (GPIO_NUM_8)
-#define BSP_I2C_SDA (GPIO_NUM_7)
+#define BSP_I2C_SCL BOARD_RESOURCE_GPIO_BSP_I2C_SCL
+#define BSP_I2C_SDA BOARD_RESOURCE_GPIO_BSP_I2C_SDA
 /** @} */ // end of i2c
 
 /** @defgroup g03_audio Audio
@@ -86,10 +87,10 @@
  *  @brief Display BSP API
  *  @{
  */
-#define BSP_LCD_BACKLIGHT (GPIO_NUM_26)
-#define BSP_LCD_RST       (GPIO_NUM_27)
-#define BSP_LCD_TOUCH_RST (GPIO_NUM_NC)
-#define BSP_LCD_TOUCH_INT (GPIO_NUM_NC)
+#define BSP_LCD_BACKLIGHT BOARD_RESOURCE_GPIO_LCD_BACKLIGHT
+#define BSP_LCD_RST       BOARD_RESOURCE_GPIO_LCD_RESET
+#define BSP_LCD_TOUCH_RST BOARD_RESOURCE_GPIO_TOUCH_RESET
+#define BSP_LCD_TOUCH_INT BOARD_RESOURCE_GPIO_TOUCH_INTERRUPT
 /** @} */ // end of display
 
 /** @defgroup g02_storage SD Card and SPIFFS
@@ -115,8 +116,8 @@
  *  @brief USB BSP API
  *  @{
  */
-#define BSP_USB_POS (GPIO_NUM_20)
-#define BSP_USB_NEG (GPIO_NUM_19)
+#define BSP_USB_POS BOARD_RESOURCE_GPIO_USB_D_PLUS
+#define BSP_USB_NEG BOARD_RESOURCE_GPIO_USB_D_MINUS
 /** @} */ // end of usb
 
 #ifdef __cplusplus

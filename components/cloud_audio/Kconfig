@@ -72,9 +72,61 @@ menu "Cloud Audio"
         range 1000 120000
 
     config CLOUD_AUDIO_MAX_RESPONSE_BYTES
-        int "Maximum cloud audio response bytes"
+        int "Legacy maximum cloud audio response bytes"
         default 2097152
         range 4096 4194304
+        help
+            Retained for compatibility with existing local sdkconfig files.
+            New code uses the separate ASR and TTS limits below.
+
+    config CLOUD_AUDIO_ASR_MAX_RESPONSE_BYTES
+        int "Maximum ASR text response bytes"
+        default 16384
+        range 4096 65536
+        help
+            ASR responses contain text and metadata, not audio. Requests that
+            exceed this bound are aborted instead of consuming more memory.
+
+    config CLOUD_AUDIO_TTS_MAX_RESPONSE_BYTES
+        int "Maximum non-streaming TTS response bytes"
+        default 262144
+        range 65536 1048576
+        help
+            The configured provider currently returns one bounded JSON/base64
+            or WAV response. This is a spool limit, not a streaming buffer.
+            JSON/base64 decoding does not duplicate the encoded audio. For an
+            SSE response, the current non-streaming fallback can temporarily
+            use up to about 3.5 times this limit while retaining the response,
+            joining Base64 chunks, decoding PCM, and adding a WAV header. The
+            256 KiB product default favors short replies on 8 MiB PSRAM;
+            increase it only after measuring the full camera/UI profile.
+
+    config CLOUD_AUDIO_TTS_TTL_MS
+        int "Cloud TTS queue time-to-live"
+        default 15000
+        range 1000 120000
+        depends on CLOUD_AUDIO_ENABLE_TTS_PLAYBACK
+        help
+            TTS items older than this are discarded so speech delayed by a
+            network outage is not played after it is no longer relevant.
+
+    config CLOUD_AUDIO_HTTP_LOCK_TIMEOUT_MS
+        int "Maximum wait for shared cloud HTTP slot"
+        default 5000
+        range 100 30000
+        help
+            Cloud audio jobs are rejected after this finite wait so a stalled
+            lower-priority cloud client cannot block them indefinitely.
+
+    config CLOUD_AUDIO_ASR_JOB_TTL_MS
+        int "Microphone ASR job time-to-live"
+        default 20000
+        range 3000 120000
+        depends on CLOUD_AUDIO_ENABLE_MIC_UPLOAD
+        help
+            Absolute budget from explicit microphone admission through capture,
+            shared cloud-slot wait, ASR HTTP, parsing, and callback dispatch.
+            Expired jobs are cancelled instead of keeping the voice chain busy.
 
     config CLOUD_AUDIO_ENABLE_MIC_UPLOAD
         bool "Enable microphone upload helper"
@@ -107,6 +159,16 @@ menu "Cloud Audio"
         default 3000
         range 500 15000
         depends on CLOUD_AUDIO_ENABLE_MIC_UPLOAD
+
+    config CLOUD_AUDIO_MAX_PCM_BYTES
+        int "Maximum buffered microphone PCM bytes"
+        default 131072
+        range 32768 262144
+        depends on CLOUD_AUDIO_ENABLE_MIC_UPLOAD
+        help
+            The provider does not currently use a verified streaming upload
+            protocol, so microphone capture uses one bounded PSRAM buffer.
+            Longer requests are clipped to this limit before recording.
 
     config CLOUD_AUDIO_ENABLE_MIC_BOOT_TEST
         bool "Record and upload microphone audio once after boot"
@@ -142,12 +204,21 @@ menu "Cloud Audio"
 
     config CLOUD_AUDIO_ENABLE_AUTO_WAKE_LISTEN
         bool "Always listen for wake phrase after Wi-Fi connects"
-        default y
+        default n
         depends on CLOUD_AUDIO_FORWARD_TRANSCRIPT_TO_LLM
         help
             After the board gets an IP address, periodically records short audio,
             sends it to ASR, and only continues to LLM/TTS when the wake phrase
-            is recognized. Non-wake transcripts are ignored silently.
+            is recognized. This is cloud polling, not local wake-word detection.
+
+    config CLOUD_AUDIO_PROACTIVE_UPLOAD_CONSENT
+        bool "I consent to proactive ambient audio upload"
+        default n
+        depends on CLOUD_AUDIO_ENABLE_AUTO_WAKE_LISTEN
+        help
+            Explicit privacy gate for periodic microphone capture and cloud ASR.
+            Leave disabled unless the user has knowingly opted in. Explicit
+            button or serial-triggered recording does not depend on this gate.
 
     config CLOUD_AUDIO_WAKE_LISTEN_RECORD_MS
         int "Auto wake listening recording duration"

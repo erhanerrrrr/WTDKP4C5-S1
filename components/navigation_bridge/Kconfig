@@ -8,15 +8,59 @@ menu "Outdoor Navigation Bridge"
             POST navigation updates and user questions to the board.
 
     config NAVIGATION_BRIDGE_HTTP_PORT
-        int "Navigation HTTP server port"
+        int "Navigation server port"
         default 8080
         range 80 65535
         depends on NAVIGATION_BRIDGE_ENABLE
+
+    choice NAVIGATION_BRIDGE_TRANSPORT
+        prompt "Navigation transport security"
+        default NAVIGATION_BRIDGE_TRANSPORT_DISABLED
+        depends on NAVIGATION_BRIDGE_ENABLE
+
+        config NAVIGATION_BRIDGE_TRANSPORT_DISABLED
+            bool "Disabled until a secure transport is configured"
+
+        config NAVIGATION_BRIDGE_TRANSPORT_HTTPS
+            bool "HTTPS with a locally supplied certificate and private key"
+
+        config NAVIGATION_BRIDGE_TRANSPORT_INSECURE_HTTP
+            bool "Plain HTTP (development only, exposes navigation data)"
+    endchoice
+
+    config NAVIGATION_BRIDGE_TLS_HANDSHAKE_TIMEOUT_MS
+        int "Navigation TLS handshake timeout in milliseconds"
+        default 10000
+        range 1000 30000
+        depends on NAVIGATION_BRIDGE_ENABLE && NAVIGATION_BRIDGE_TRANSPORT_HTTPS
+        help
+            HTTPS uses components/navigation_bridge/private/nav_server_cert.pem
+            and nav_server_key.pem. These user-owned files are git-ignored.
 
     config NAVIGATION_BRIDGE_MAX_BODY_BYTES
         int "Maximum JSON body bytes"
         default 2048
         range 256 8192
+        depends on NAVIGATION_BRIDGE_ENABLE
+
+    config NAVIGATION_BRIDGE_AUTH_TOKEN
+        string "Navigation bridge pairing token"
+        default ""
+        depends on NAVIGATION_BRIDGE_ENABLE
+        help
+            Required Bearer token for every navigation endpoint. Configure this
+            secret manually with idf.py menuconfig; never place it in defaults.
+
+    config NAVIGATION_BRIDGE_RATE_LIMIT_REQUESTS
+        int "Maximum requests per rate-limit window"
+        default 20
+        range 1 120
+        depends on NAVIGATION_BRIDGE_ENABLE
+
+    config NAVIGATION_BRIDGE_RATE_LIMIT_WINDOW_MS
+        int "Rate-limit window in milliseconds"
+        default 10000
+        range 1000 60000
         depends on NAVIGATION_BRIDGE_ENABLE
 
     config NAVIGATION_BRIDGE_MIN_NAV_SPEAK_MS

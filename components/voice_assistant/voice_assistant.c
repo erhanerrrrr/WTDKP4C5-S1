@@ -7,6 +7,7 @@
 #include "esp_check.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
 #include "sdkconfig.h"
 #include "voice_input.h"
 
@@ -14,6 +15,7 @@ static const char *TAG = "voice_assistant";
 static bool s_initialized;
 static voice_assistant_event_handler_t s_event_handler;
 static void *s_event_handler_ctx;
+static portMUX_TYPE s_event_lock = portMUX_INITIALIZER_UNLOCKED;
 
 static void json_escape(const char *input, char *output, size_t output_size)
 {
@@ -38,6 +40,26 @@ static void json_escape(const char *input, char *output, size_t output_size)
     output[out] = '\0';
 }
 
+#if CONFIG_VOICE_ASSISTANT_ENABLE && CONFIG_VOICE_ASSISTANT_ENABLE_SERIAL_EVENT_OUTPUT
+static const char *serial_event_name(const char *event)
+{
+    static const char *const allowed_events[] = {
+        "answer_text",
+        "assistant_ready",
+        "capture_photo_request",
+        "question_text",
+        "wake_word_detected",
+    };
+
+    for (size_t i = 0; i < sizeof(allowed_events) / sizeof(allowed_events[0]); i++) {
+        if (strcmp(event, allowed_events[i]) == 0) {
+            return allowed_events[i];
+        }
+    }
+    return "unknown";
+}
+#endif
+
 static void emit_event(const char *event, const char *detail_json)
 {
 #if CONFIG_VOICE_ASSISTANT_ENABLE
@@ -47,9 +69,18 @@ static void emit_event(const char *event, const char *detail_json)
     if (!detail_json || detail_json[0] == '\0') {
         detail_json = "{}";
     }
-    printf("VOICE_QA_EVENT {\"event\":\"%s\",\"detail\":%s}\n", event, detail_json);
-    if (s_event_handler != NULL) {
-        s_event_handler(event, detail_json, s_event_handler_ctx);
+#if CONFIG_VOICE_ASSISTANT_ENABLE_SERIAL_EVENT_OUTPUT
+    printf("VOICE_QA_EVENT event=%s detail=REDACTED detail_bytes=%u\n",
+           serial_event_name(event), (unsigned)strlen(detail_json));
+#endif
+    voice_assistant_event_handler_t handler;
+    void *handler_ctx;
+    portENTER_CRITICAL(&s_event_lock);
+    handler = s_event_handler;
+    handler_ctx = s_event_handler_ctx;
+    portEXIT_CRITICAL(&s_event_lock);
+    if (handler != NULL) {
+        handler(event, detail_json, handler_ctx);
     }
 #else
     (void)event;
@@ -59,8 +90,10 @@ static void emit_event(const char *event, const char *detail_json)
 
 void voice_assistant_register_event_handler(voice_assistant_event_handler_t handler, void *user_ctx)
 {
+    portENTER_CRITICAL(&s_event_lock);
     s_event_handler = handler;
     s_event_handler_ctx = user_ctx;
+    portEXIT_CRITICAL(&s_event_lock);
 }
 
 esp_err_t voice_assistant_init(void)

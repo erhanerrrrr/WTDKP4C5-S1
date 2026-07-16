@@ -1,51 +1,36 @@
+set(main_requires
+    board_resources
+    runtime_metrics
+    speech
+    voice_assistant
+    voice_input
+    cloud_llm
+    cloud_audio
+    cloud_vision
+    connectivity_service
+    navigation_bridge
+    yolo_vehicle_debug
+    tinyf_laser
+    runtime_gate
+    esp_video
+    esp_cam_sensor
+    imx219_sensor
+    esp_timer
+    esp_mm
+    esp_driver_i2c
+    esp_driver_gpio
+    nvs_flash
+    esp_event
+    esp_netif
+    esp_wifi
+    espressif__esp_wifi_remote
+    espressif__esp_hosted
+)
+
 idf_component_register(
     SRCS main.cpp
     INCLUDE_DIRS .
-    REQUIRES apps wtdkp4c5_s1_board speech voice_assistant voice_input cloud_llm cloud_audio cloud_vision navigation_bridge yolo_vehicle_debug tinyf_laser runtime_gate esp_video esp_cam_sensor imx219_sensor esp_timer esp_mm esp_driver_ppa esp_driver_i2c esp_driver_gpio esp_driver_ledc nvs_flash esp_event esp_netif esp_wifi espressif__esp_wifi_remote espressif__esp_hosted)
-
-idf_component_get_property(LVGL_LIB lvgl__lvgl COMPONENT_LIB)
-target_compile_options(
-    ${LVGL_LIB} 
-    PRIVATE 
-        -DLV_LVGL_H_INCLUDE_SIMPLE
-        -DLV_USE_DEMO_MUSIC
+    REQUIRES ${main_requires}
 )
-
-idf_component_get_property(FREETYPE_DIR espressif__freetype COMPONENT_DIR)
-target_include_directories(${LVGL_LIB} PRIVATE "${FREETYPE_DIR}/freetype/include")
-
-idf_component_get_property(FREETYPE_LIB espressif__freetype COMPONENT_LIB)
-target_link_libraries(${LVGL_LIB} PUBLIC ${FREETYPE_LIB})
-
-if(CONFIG_ESP_BROOKESIA_MEMORY_USE_CUSTOM)
-    idf_build_get_property(build_components BUILD_COMPONENTS)
-    foreach(COMPONENT ${build_components})
-        if(COMPONENT MATCHES "esp-brookesia" OR COMPONENT MATCHES "espressif__esp-brookesia")
-            set(TARGET_COMPONENT ${COMPONENT})
-            break()
-        endif()
-    endforeach()
-
-    if(TARGET_COMPONENT STREQUAL "")
-        message(FATAL_ERROR "Component 'esp-brookesia' not found.")
-    else()
-        idf_component_get_property(ESP_BROOKESIA_LIB ${TARGET_COMPONENT} COMPONENT_LIB)
-    endif()
-
-    target_compile_options(
-        ${ESP_BROOKESIA_LIB}
-        PUBLIC
-            -Wno-error=mismatched-new-delete
-            "-DESP_BROOKESIA_MEMORY_CUSTOM_MALLOC(x)=heap_caps_aligned_alloc(1, x, MALLOC_CAP_SPIRAM)"  "-DESP_BROOKESIA_MEMORY_CUSTOM_FREE=free"
-    )
-endif()
-
-if(CONFIG_LV_MEM_CUSTOM)
-    target_compile_options(
-        ${LVGL_LIB} 
-        PRIVATE 
-            "-DLV_MEM_CUSTOM_ALLOC(x)=heap_caps_malloc(x, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)"
-    )
-endif()
 
 # spiffs_create_partition_image(storage ../spiffs FLASH_IN_PROJECT)

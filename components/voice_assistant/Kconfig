@@ -8,6 +8,15 @@ menu "Voice Assistant"
         bool "Emit voice assistant ready event at boot"
         default y
 
+    config VOICE_ASSISTANT_ENABLE_SERIAL_EVENT_OUTPUT
+        bool "Print redacted voice event metadata to the serial console"
+        default n
+        depends on VOICE_ASSISTANT_ENABLE
+        help
+            Print only a fixed event name and the redacted detail byte count.
+            Questions and cloud answers remain available only to the in-process
+            handler and are never written to the serial console.
+
     config VOICE_ASSISTANT_DEFAULT_WAKE_WORD
         string "Default wake word"
         default "nihao_shijie"

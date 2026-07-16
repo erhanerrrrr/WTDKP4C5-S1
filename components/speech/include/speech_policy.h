@@ -57,6 +57,7 @@ esp_err_t speech_policy_init(void);
 void speech_policy_set_mode(speech_policy_mode_t mode);
 speech_policy_mode_t speech_policy_get_mode(void);
 speech_policy_decision_t speech_policy_evaluate_scene(const speech_policy_scene_t *scene);
+void speech_policy_clear_hazard(const char *source, const char *object);
 
 const char *speech_policy_mode_to_string(speech_policy_mode_t mode);
 const char *speech_policy_priority_to_string(speech_policy_priority_t priority);

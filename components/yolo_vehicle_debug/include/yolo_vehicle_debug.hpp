@@ -18,7 +18,8 @@ bool yolo_vehicle_debug_submit_rgb565_frame(const void *frame,
                                             size_t bytesused,
                                             uint16_t width,
                                             uint16_t height,
-                                            uint32_t frame_id);
+                                            uint32_t frame_id,
+                                            int64_t frame_timestamp_us);
 
 #ifdef __cplusplus
 }

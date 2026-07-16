@@ -1,5 +1,5 @@
 idf_component_register(
     SRCS "voice_input.c"
     INCLUDE_DIRS "include"
-    REQUIRES esp_driver_i2s esp_timer
+    REQUIRES esp_driver_i2s esp_timer freertos runtime_metrics
 )

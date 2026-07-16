@@ -1,32 +1,32 @@
-# WTDKP4C5-S1-1V1 示例项目
+# 听见世界的色彩
 
 [英文版本](./README.md)
 
 ## 项目简介
 
-这是一个基于WTDKP4C5-S1-1V1的示例项目，采用ESP-Brookesia UI框架展示类似智能手机的用户界面。该项目集成了多种应用程序功能，摄像头、游戏、计算器等，并支持人脸检测和行人检测等计算机视觉功能。
+这是一个基于 ESP32-P4 和 WTDKP4C5-S1-1V1 开发板的无屏视障出行探索伙伴。产品构建把内存和调度资源优先留给相机、行人检测、测距和语音；LCD、触摸、LVGL、Brookesia 与示例应用不进入产品依赖闭包。
 
-当前分支面向无屏视障出行辅助场景，保留摄像头、轻量 Pico 行人检测、TinyF 激光测距、I2S 麦克风、I2S 扬声器、Wi-Fi、云端 ASR/LLM/视觉/TTS 等核心能力。设备开机后播放本地“已开机”提示音；联网后可脱离串口工作，后台持续监听语音发语词。普通问题进入 ASR -> LLM -> TTS 问答链路；涉及当前画面的问题进入 ASR -> 云端视觉 -> TTS 链路。
+当前分支面向无屏视障出行辅助场景，保留摄像头、轻量 Pico 行人检测、TinyF 激光测距、I2S 麦克风、I2S 扬声器，以及配置后可用的 Wi-Fi、云端 ASR/LLM/视觉/TTS 能力。设备先启动本地距离、视觉和告警闭环，联网失败不会阻塞本地辅助功能。普通问题可在显式触发录音后进入 ASR -> LLM -> TTS 链路；涉及当前画面的问题进入 ASR -> 云端视觉 -> TTS 链路。当前显式录音入口是公共 API 和默认启用的串口 `test mic` 诊断命令，量产前仍需接入经过确认的硬件按键或本地唤醒引擎。周期性环境音频和图像上传默认关闭，只有同时启用功能并明确授予 consent 才会运行。
 
 ## 视障出行辅助工作流
 
 ### 模块调用关系
 
-- 启动与联网：`app_main` 初始化音频、语义调度、麦克风、云端 LLM、云端音频、云端视觉和导航桥；开机时播放本地“已开机”提示音，Wi-Fi 获得 IP 后只启动云端链路和传感器，不再复用开机提示音。
-- 语音问答：`voice_input` 录音，`cloud_audio` 调用 MiMo ASR；识别到“我想问”“请问”“问一下”“帮我看看”等强触发词后继续录到 1 秒静音。普通问题送入 DeepSeek LLM，最后调用 MiMo TTS 并通过 I2S 扬声器播放；普通疑问句可直接触发 LLM，闲聊陈述和短噪声不触发。
-- TinyF 距离提醒：`tinyf_laser` 持续读取前方距离，但只在每次接近过程中触发 3 米和 1 米两个提醒点；超过 5 米后重置下一轮提醒。
-- 相机与本地视觉：相机持续获取 RGB565 帧，`yolo_vehicle_debug` 当前加载 `pedestrian_detect_pico_s8_v1.espdl` 轻量 Pico 行人检测模型，只识别行人；当前约 1 秒接收一帧，检测结果提交给 `speech_semantics`，再由 `speech_policy` 判断是否播报。
-- 云端视觉问答：相机持续把最近 RGB565 画面缓存给 `cloud_vision`。当 ASR 问题包含“前面”“前方”“这是什么”“有什么”“帮我看”“路况”“障碍”“行人”“车”“红绿灯”“台阶”等视觉关键词时，`cloud_audio` 会把当前画面和问题一起提交给 MiMo `mimo-v2.5` 视觉模型，再将视觉回答交给 MiMo TTS 播放；该链路需要单独配置云端视觉 API key。
-- 主动扫街：`cloud_vision` 在联网、相机出图、YOLO 首帧加载结束后，每 150 秒主动上传一次当前画面，让设备像“扫街”一样播报一句最重要的出行信息；如果正在播放语音或已有视觉请求在执行，本轮主动扫街会跳过。
-- 导航桥：`navigation_bridge` 接收外部导航状态，生成转向、距离、到达等语音提示。
+- 启动与联网：`app_main` 先非破坏性初始化 NVS，再依次启动本地音频、语义调度、TinyF、相机和检测服务，最后异步启动网络与云服务。NVS 或网络异常不会擦除配置，也不会阻塞本地传感器。C5 传输只有通过 `board_resources` 引脚校验后才启动。
+- 语音问答：显式触发后由 `voice_input` 录音，`cloud_audio` 调用 MiMo ASR；识别到“我想问”“请问”“问一下”“帮我看看”等强触发词后继续录到 1 秒静音。普通问题送入 DeepSeek LLM，最后调用 MiMo TTS 并通过 I2S 扬声器播放；普通疑问句可直接触发 LLM，闲聊陈述和短噪声不触发。当前未集成经过验证的本地中文唤醒词引擎；串口诊断入口暂作为显式触发保底，不宣称已经具备量产级免手操作唤醒。
+- TinyF 距离提醒：`tinyf_laser` 持续读取前方距离并提交带时间戳的 observation。距离数据 300 ms 未更新即失效，串口连续错误会触发驱动恢复，旧距离不会继续参与播报。
+- 相机与本地视觉：独立的 assistive camera service 持有 CSI capture、Pico 生命周期和云快照，相机持续获取 RGB565 帧，`yolo_vehicle_debug` 当前加载 `pedestrian_detect_pico_s8_v1.espdl` 轻量 Pico 行人检测模型，只识别行人；检测器只保留一个待处理缓冲，推理忙时丢弃中间帧而不堆积，结果通过统一 observation 总线提交给 `speech_semantics`。整条链路不依赖显示服务。
+- 云端视觉问答：相机把最近画面缩小到固定上限后更新 `cloud_vision` 的单一快照。当 ASR 问题包含“前面”“前方”“这是什么”“有什么”“帮我看”“路况”“障碍”“行人”“车”“红绿灯”“台阶”等视觉关键词时，`cloud_audio` 会把当前画面和问题一起提交给 MiMo `mimo-v2.5` 视觉模型，再将视觉回答交给 MiMo TTS 播放；该链路需要单独配置云端视觉 API key。
+- 主动扫街：默认关闭。只有手动启用主动扫描并单独授予主动上传 consent 后，`cloud_vision` 才会按配置周期提交画面；忙碌、断网、过期或内存不足时直接丢弃低优先级请求。
+- 导航桥：`navigation_bridge` 只有配置配对令牌后才启动，所有接口都要求 Bearer 鉴权，并对请求做限速、长度和字段校验。
 
 ### 全局语音调度策略
 
 `speech_semantics` 和 `speech_policy` 作为轻量全局语音调度入口，统一处理距离、视觉、导航和问答相关的语音事件。调度策略按优先级抑制重复提示，避免盲人用户在移动时被低价值信息打扰。
 
-- `critical`：前方约 1 米危险，优先使用本地预置音频，允许打断普通提示。
+- `critical`：前方 0.3 米内危险，使用本地预置音频，可打断普通 TTS 和录音，不依赖网络。
 - `high`：需要立即动作的场景，例如近距离障碍、明显车辆风险、需要减速或转向。
-- `normal`：普通环境信息，例如远距离车辆或 3 米距离提醒，使用简短模板或云端 TTS。
+- `normal`：普通环境信息，例如一般行人或导航提示，使用简短模板或云端 TTS。
 - `low`：开发测试、重复状态、低价值信息，默认不主动打扰。
 
 ### 语音问题触发策略
@@ -43,27 +43,27 @@ ASR 识别文字后先在本地判断是否需要进入问答链路，再判断�
 
 Pico 行人检测只负责发现行人，是否播报由 `speech_semantics` 再过滤：
 
-- 中心通行区：只把画面中间约 50% 宽度内的行人视为可能影响前进。
-- 侧边行人：默认只写入近期环境上下文，不主动播报。
-- 稳定性：中心行人需要最近 3 次检测中至少 2 次出现，才进入播报策略。
-- 距离融合：播报文案会结合 TinyF 前方距离，例如“前方 1.2 米有行人，请减速”；TinyF 的 3 米和 1 米距离提醒仍独立工作。
+- 中心通行区：画面中间约 50% 宽度内的行人优先视为可能影响前进。
+- 侧边行人：仍参与风险判断，避免完全漏报，但使用更低优先级和去重策略减少干扰。
+- 稳定性：较大的中心目标可首帧进入策略；较小目标需要最近观测中重复出现，避免单帧误报。
+- 距离融合：播报文案会结合有效期内的 TinyF 前方距离；过期距离会被清除，不与新的视觉结果错误融合。
 
 ### TinyF 距离播报策略
 
-TinyF 不再按 4/3/2/1 米连续播报，避免占用语音通道和云端资源。当前策略为：
+TinyF 使用 0.8/0.5/0.3 米三级风险区间，并对进入、换区、重复和退出分别处理：
 
-- 从安全距离进入 3 米内：播报固定模板“前方三米内有障碍，请注意。”
-- 继续进入 1 米内：播放本地预置障碍提示音。
-- 保持在 3 米内或 1 米内：不重复播报。
-- 距离重新大于 5 米：重置状态，允许下一轮 3 米和 1 米提醒。
+- 进入 0.8 米内：进入注意区，按 20 秒最小间隔重复。
+- 进入 0.5 米内：进入警告区，按 10 秒最小间隔重复。
+- 进入 0.3 米内：立即播放本地障碍提示音，按 1.5 秒最小间隔重复，并抢占普通云端音频。
+- 距离稳定大于 1.2 米 3 秒后退出风险状态；数据超过 300 ms 未更新时立即清除，等待新观测。
 
 ### 模型调用原则
 
 - 本地视觉：当前运行 Pico 行人检测，只识别行人；不识别车辆、红绿灯、台阶、坑洞或通用物体。
 - TinyF：本地实时运行，只输出关键距离阈值事件。
-- ASR：只在后台监听发语词或用户主动语音问答时调用。
+- ASR：默认只在用户显式触发录音后调用；自动监听及其主动上传 consent 均默认关闭。
 - 云端视觉：只在用户问题明确涉及当前画面、前方路况或“这是什么”时调用，并使用相机最近一帧辅助回答。
-- 主动扫街：默认每 150 秒调用一次云端视觉；忙碌时跳过，不排队堆积。
+- 主动扫街：默认关闭；启用和 consent 缺一不可，忙碌时跳过，不排队堆积。
 - LLM：只在普通用户问题或需要自然语言组织的场景中调用；视觉问题、距离阈值提醒不调用 LLM。
 - TTS：用于用户问答回复、固定模板提醒和部分普通提示；高危近距离提醒优先使用本地预置音频。
 
@@ -75,12 +75,15 @@ TinyF 不再按 4/3/2/1 米连续播报，避免占用语音通道和云端资�
 
 ## 主要特性
 
-- 🎯 **智能手机式UI界面** - 基于ESP-Brookesia框架
-- 📱 **多种应用程序** - 计算器、2048游戏、摄像头应用
-- 🤖 **AI视觉功能** - 人脸检测、行人检测
-- 🖥️ **高清显示** - 支持MIPI DSI接口显示屏
-- 🌐 **网络连接** - WIFI,BLE支持
-- 📷 **摄像头支持** - 1280x960分辨率摄像头
+- **本地安全闭环**：assistive camera service、Pico 行人检测、TinyF 和本地临界告警不等待网络或显示界面。
+- **相机职责拆分**：CSI capture、推理、observation 和云快照由独立无屏服务持有。
+- **有界资源调度**：相机帧、observation、语音请求和云任务均采用有界队列、有效期和取消机制。
+- **可抢占语音**：近距离危险能够中断普通 TTS 和录音，先播放本地告警。
+- **隐私保护**：主动环境上传默认关闭，导航接口要求配对鉴权，敏感正文不写入日志。
+- **运行可观测性**：周期记录内外部内存、最大连续块、相机、推理、测距、音频和任务栈指标。
+- **无显示依赖**：产品构建不编译或链接 LCD BSP、LVGL、Brookesia 和界面应用。
+
+重构的设计依据见 [重构方案](./docs/refactor_plan.md)，实现状态和实机验收步骤见 [重构实现与验收记录](./docs/refactor_implementation.md)。
 
 ## 环境搭建
 
@@ -90,7 +93,6 @@ TinyF 不再按 4/3/2/1 米连续播报，避免占用语音通道和云端资�
 
 ![WTDKP4C5-S1-1V1](./docs/WTDKP4C5-S1-1V1.png#pic_center)
 
-- **显示屏**: MIPI DSI接口显示屏(ek79007)
 - **摄像头**: OV5647
 
 
@@ -143,6 +145,7 @@ idf.py monitor
 
 - ESP32P4自身是不支持WIFI，因此使用WIFI则需要加一个支持WIFI/BLE的协处理器；
 - 当前开发板搭配的是ESP32C5，使用SDIO通信。
+- 只有在精确板版和配套 C5 固件核对完成后，才可启用 `BOARD_RESOURCES_C5_PINOUT_CONFIRMED`，并把启动日志中的非敏感 `transport_signature` 人工填入 `BOARD_RESOURCES_C5_PINOUT_SIGNATURE`；transport、controller 或 GPIO 变化会自动使旧确认失效。
 
 ### 使用
 
@@ -152,10 +155,6 @@ idf.py monitor
 
 ```bash
 (Top) → Component config → Wi-Fi Remote → choose slave target
-```
-且需要在menuconfig中将LV_USE_FREETYPE宏打开
-```bash
-(Top) → Component config → LVGL configuration → 3rd Party Libraries
 ```
 
 >[!NOTE] 需要注意引脚配置
@@ -192,14 +191,11 @@ phone_wtdkp4c5_s1_board/
 │   ├── CMakeLists.txt              # 主程序构建配置
 │   └── idf_component.yml           # 组件依赖配置
 ├── components/                     # 自定义组件
-│   ├── apps/                       # 应用程序组件
-│   │   ├── calculator/             # 计算器应用
-│   │   ├── camera/                 # 摄像头应用
-│   │   ├── game_2048/              # 2048游戏
-│   │   ├── setting/                # 设置应用
 │   ├── human_face_detect/          # 人脸检测组件
 │   ├── pedestrian_detect/          # 行人检测组件
-│   ├── wtdkp4c5_s1_board/          # 开发板支持包(BSP)
+│   ├── speech/                     # I2S 播放与语义调度
+│   ├── tinyf_laser/                # 距离采集
+│   ├── voice_input/                # I2S 麦克风输入
 ├── CMakeLists.txt                  # 顶层构建配置
 ├── sdkconfig.defaults              # 默认SDK配置
 ├── partitions.csv                  # 分区表配置
@@ -209,20 +205,16 @@ phone_wtdkp4c5_s1_board/
 ### 核心组件说明
 
 #### 1. 主程序 (`main/`)
-- **main.cpp**: 程序入口，初始化系统、显示、存储、网络等模块，并启动各个应用程序
+- **main.cpp**: 无屏程序入口，先启动本地感知与告警，再异步启动网络和云模块
 
-#### 2. 应用程序 (`components/apps/`)
-- **calculator/**: 计算器应用，支持基本四则运算
-- **camera/**: 摄像头应用，支持拍照和视频预览
-- **game_2048/**: 经典2048数字游戏
-- **setting/**: 系统设置应用
-
-#### 3. AI视觉组件
+#### 2. AI视觉组件
 - **human_face_detect/**: 人脸检测算法实现
 - **pedestrian_detect/**: 行人检测算法实现
 
-#### 4. 硬件抽象层
-- **wtdkp4c5_s1_board/**: 开发板专用BSP，提供硬件初始化和驱动接口
+#### 3. 本地辅助组件
+- **speech/**: I2S 播放、本地告警、优先级和语义融合
+- **tinyf_laser/**: TinyF UART 距离采集、TTL 与恢复
+- **voice_input/**: I2S 麦克风采集和自动左右 slot 选择
 
 ## 分区配置
 
@@ -248,7 +240,6 @@ idf.py monitor
 
 ### 常用配置项
 通过 `idf.py menuconfig` 可以配置：
-- 显示屏参数设置
 - 摄像头分辨率配置
 - Wi-Fi配置
 
@@ -258,16 +249,6 @@ idf.py monitor
 | 组件名称 | 版本要求 | 描述 |
 |---------|---------|------|
 | **ESP-IDF** | v5.5.0 (commit: cbe9388f45dd8f33fc560c9727d429e8e107d476) | ESP32开发框架 |
-| **espressif/esp-brookesia** | 0.4.2 | 智能手机式UI框架 |
-| **lvgl/lvgl** | 8.4.0 | 轻量级图形库 |
-| **espressif/esp_lvgl_port** | 2.6.0 | LVGL移植层 |
-
-### 显示屏和触摸组件
-| 组件名称 | 版本要求 | 目标芯片 | 描述 |
-|---------|---------|----------|------|
-| **espressif/esp_lcd_ek79007** | 1.0.2 | ESP32P4 | EK79007显示屏驱动 |
-| **espressif/esp_lcd_touch** | 1.1.2 | 通用 | 触摸屏基础驱动 |
-| **esp_lcd_touch_gt911** | 1.1.3 | 通用 | GT911触摸控制器 |
 
 ### 摄像头组件
 | 组件名称 | 版本要求 | 目标芯片 | 描述 |
@@ -531,7 +512,7 @@ I (11519) RPC_WRAP: ESP Event: Station mode: Connected
 I (11566) RPC_WRAP: sta mac address is [d0:cf:13:e0:f5:ec]
 I (11566) esp_wifi_remote: esp_wifi_internal_reg_rxcb: sta: 0x481694f2
 --- 0x481694f2: wifi_sta_receive at /home/qmsd/esp/esp5.5/esp-idf/components/esp_wifi/src/wifi_netif.c:39
-I (11567) EUI_Setting: connected to ap SSID:, password:.
+I (11567) EUI_Setting: Wi-Fi connection requested: SSID=SET password=SET
 I (12441) sntp: Time is not set yet. Connecting to WiFi and getting time over NTP.
 I (12441) sntp: Initializing SNTP
 I (12441) sntp: Waiting for system time to be set... (1/10)

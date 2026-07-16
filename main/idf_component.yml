@@ -2,10 +2,6 @@
 dependencies:
   ## Required IDF version
   idf: '>=5.3'
-  espressif/freetype:
-    version: '*'
-  espressif/esp-brookesia:
-    version: 0.4.*
   espressif/esp_wifi_remote:
     version: 0.14.2
   espressif/esp_hosted:

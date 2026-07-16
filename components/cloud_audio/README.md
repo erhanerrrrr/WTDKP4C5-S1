@@ -9,11 +9,8 @@ It covers two development paths:
 
 ## Text-to-speech playback
 
-When another component emits:
-
-```text
-SPEECH_EVENT {"event":"tts_request","detail":{"text":"..."}}
-```
+When another component emits the in-process `tts_request` event, serial output
+is redacted and reports only the event name and detail byte count.
 
 `cloud_audio` registers a local event handler with `speech_player`, calls the
 configured TTS endpoint, decodes the returned WAV, and plays it through the I2S
@@ -54,8 +51,10 @@ as a mono 16-bit WAV file, base64 encodes it, and POSTs JSON:
 }
 ```
 
-The response is expected to contain `text` or `transcript`. If neither exists,
-the raw response body is returned to the callback.
+The response must be complete JSON with exactly one supported transcript field:
+`choices[0].message.content`, root `text`, or root `transcript`. Ambiguous,
+oversized, invalid UTF-8, or non-JSON responses are rejected; response bodies
+are never logged or returned as fallback text.
 
 Configure locally:
 
@@ -74,6 +73,36 @@ Cloud Audio
 
 For bring-up, enable `CLOUD_AUDIO_ENABLE_MIC_BOOT_TEST` to record and upload once
 after boot. Keep it disabled for normal use.
+
+Periodic cloud-ASR polling is disabled by default. It starts only when both
+`CLOUD_AUDIO_ENABLE_AUTO_WAKE_LISTEN` and the explicit
+`CLOUD_AUDIO_PROACTIVE_UPLOAD_CONSENT` privacy gate are enabled. This polling is
+not a local wake-word engine; explicit button or serial-triggered recordings use
+`cloud_audio_record_and_upload_async()` and do not require proactive consent.
+
+## Bounded memory and cancellation
+
+- ASR text and non-streaming TTS responses have separate configured limits.
+- ASR admission is calculated from the actual sample count and the bounded PCM,
+  WAV, Base64, JSON, and response buffers. TTS admission is calculated from the
+  configured response limit instead of using a shared fixed cloud estimate.
+- The shared HTTP gate preserves, in addition to each calculated request peak,
+  2 MiB of free PSRAM, 1 MiB of largest-block PSRAM, 64 KiB of internal SRAM,
+  and 32 KiB of TLS/HTTP headroom by default.
+- Response `Content-Type` is validated. Large JSON TTS responses are parsed by
+  removing the Base64 span from a bounded metadata skeleton, then decoding
+  directly from the original spool so the encoded audio is not duplicated.
+- SSE TTS is still a bounded, non-streaming compatibility path. Its worst PCM
+  decode peak is about `3.5 * CLOUD_AUDIO_TTS_MAX_RESPONSE_BYTES` (about 1.75 MiB
+  with the 512 KiB default), including response, joined Base64, PCM, and WAV.
+- Microphone PCM uses one bounded PSRAM buffer, and cloud allocations do not
+  fall back to internal SRAM when PSRAM is exhausted.
+- Cloud jobs wait a finite time for the shared HTTP slot. Gate waits poll the
+  request deadline and cancellation generation, so stale work exits before it
+  acquires the slot; stale queued TTS items expire instead of playing after a
+  long outage.
+- `cloud_audio_cancel_recording()`, `cloud_audio_cancel_tts()`, and
+  `cloud_audio_cancel_all()` allow a local critical alert to stop cloud work.
 
 ## Hardware bring-up order
 

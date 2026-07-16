@@ -13,9 +13,10 @@ uses:
 - `espressif/esp_hosted`
 - SDIO slot 1
 - CLK GPIO18, CMD GPIO19, D0 GPIO14, D1 GPIO15, D2 GPIO16, D3 GPIO17
-- C5 reset GPIO54
+- C5 reset GPIO13 (historical WTDKP4C5-S1 runtime evidence; verify the exact board/C5 firmware before confirming transport)
 
-The Settings app is enabled so Wi-Fi can be configured from the board UI.
+The product build is headless. Wi-Fi credentials and cloud configuration are
+user-owned values configured manually with `idf.py menuconfig`.
 
 ## Local configuration
 

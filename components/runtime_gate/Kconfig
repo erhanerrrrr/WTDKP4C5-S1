@@ -1,0 +1,23 @@
+menu "Runtime Resource Gate"
+
+    config RUNTIME_GATE_PSRAM_RESERVE_BYTES
+        int "PSRAM bytes reserved for local assistive services"
+        default 2097152
+        range 262144 2097152
+
+    config RUNTIME_GATE_PSRAM_LARGEST_RESERVE_BYTES
+        int "Largest PSRAM block preserved after cloud admission"
+        default 1048576
+        range 131072 1048576
+
+    config RUNTIME_GATE_INTERNAL_RESERVE_BYTES
+        int "Internal SRAM bytes reserved before cloud HTTP"
+        default 65536
+        range 32768 262144
+
+    config RUNTIME_GATE_INTERNAL_HTTP_HEADROOM_BYTES
+        int "Additional internal SRAM headroom for TLS/HTTP"
+        default 32768
+        range 16384 131072
+
+endmenu

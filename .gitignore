@@ -1,4 +1,4 @@
-build/
+/build*/
 .vscode/
 managed_components/
 dependencies.lock
@@ -7,3 +7,4 @@ sdkconfig
 .cache/
 sdkconfig.old
 tmp/
+components/navigation_bridge/private/

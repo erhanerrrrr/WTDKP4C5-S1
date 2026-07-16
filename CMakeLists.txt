@@ -5,6 +5,10 @@
 cmake_minimum_required(VERSION 3.5)
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 
+# The shipping firmware is headless. Build only main and its dependency closure
+# so LCD, touch, LVGL, Brookesia, demo apps, and their BSP are not compiled.
+set(COMPONENTS main)
+
 set(CXX_COMPILE_OPTIONS
     -Wno-deprecated-enum-enum-conversion
     -Wno-write-strings

@@ -20,6 +20,7 @@ typedef struct {
 esp_err_t voice_input_init(void);
 esp_err_t voice_input_start(void);
 esp_err_t voice_input_stop(void);
+void voice_input_cancel_read(void);
 esp_err_t voice_input_read(int16_t *samples, size_t sample_count, size_t *samples_read, uint32_t timeout_ms);
 esp_err_t voice_input_get_info(voice_input_info_t *info);
 

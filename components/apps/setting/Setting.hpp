@@ -5,6 +5,8 @@
  */
 #pragma once
 
+#include <atomic>
+
 #include <array>
 #include <map>
 #include <string>
@@ -95,7 +97,7 @@ private:
     static void onSliderPanelLightSwitchValueChangeEventCallback( lv_event_t * e);
 
     bool _is_ui_resumed;
-    bool _is_ui_del;
+    std::atomic_bool _is_ui_del;
     SettingScreenIndex_t _screen_index;
     WifiSignalStrengthLevel_t _wifi_signal_strength_level;
     lv_obj_t *_panel_wifi_connect;
